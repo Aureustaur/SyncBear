@@ -141,10 +141,10 @@ fn matches_dst_baseline(dst: &FileEntry, base: &BaselineState) -> bool {
     if base.remote_size != Some(dst.size) {
         return false;
     }
-    if let (Some(b_etag), Some(d_etag)) = (&base.remote_etag, &dst.etag) {
-        if b_etag == d_etag {
-            return true;
-        }
+    if let (Some(b_etag), Some(d_etag)) = (&base.remote_etag, &dst.etag)
+        && b_etag == d_etag
+    {
+        return true;
     }
     base.remote_mtime_ms
         .is_some_and(|ms| (ms / 1000 - dst.mtime_ms / 1000).abs() <= 2)
@@ -515,11 +515,12 @@ pub async fn cleanup_deselected_local_only(
         .await
         .map_err(|e| format!("DB task panicked during selective cleanup: {e}"))??;
 
+    type CandidateScan = (Vec<(String, PathBuf)>, Vec<(usize, PathBuf)>);
     let local_root_c = local_root.clone();
     let newly_excluded_c = newly_excluded.clone();
     let old_excluded_c = old_excluded.to_vec();
     let (candidate_files, mut candidate_dirs) = tokio::task::spawn_blocking(
-        move || -> Result<(Vec<(String, PathBuf)>, Vec<(usize, PathBuf)>), String> {
+        move || -> Result<CandidateScan, String> {
             let mut files: Vec<(String, PathBuf)> = Vec::new();
             let mut dirs: Vec<(usize, PathBuf)> = Vec::new();
 

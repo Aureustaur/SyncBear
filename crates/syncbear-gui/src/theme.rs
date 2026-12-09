@@ -79,10 +79,8 @@ pub fn parse_kdeglobals(raw: &str) -> Option<KdePalette> {
                 "BackgroundAlternate" => window_alt = parse_rgb_triple(val),
                 "ForegroundNormal" => text_fg = parse_rgb_triple(val),
                 "ForegroundInactive" => muted_fg = parse_rgb_triple(val),
-                "DecorationFocus" => {
-                    if accent.is_none() {
-                        accent = parse_rgb_triple(val);
-                    }
+                "DecorationFocus" if accent.is_none() => {
+                    accent = parse_rgb_triple(val);
                 }
                 _ => {}
             },
@@ -101,11 +99,9 @@ pub fn parse_kdeglobals(raw: &str) -> Option<KdePalette> {
                     accent = parse_rgb_triple(val);
                 }
             }
-            "[General]" => {
-                if key == "AccentColor" {
-                    if let Some(c) = parse_rgb_triple(val) {
-                        accent = Some(c);
-                    }
+            "[General]" if key == "AccentColor" => {
+                if let Some(c) = parse_rgb_triple(val) {
+                    accent = Some(c);
                 }
             }
             _ => {}

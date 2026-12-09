@@ -23,7 +23,7 @@ pub fn load_tray_icon() -> Vec<ksni::Icon> {
         let resized = img.resize_exact(64, 64, FilterType::Lanczos3);
         let (width, height) = resized.dimensions();
         let mut data = resized.into_rgba8().into_raw();
-        for pixel in data.chunks_exact_mut(4) {
+        for pixel in data.as_chunks_mut::<4>().0 {
             // StatusNotifierItem IconPixmap requires ARGB32 network byte order.
             pixel.rotate_right(1);
         }

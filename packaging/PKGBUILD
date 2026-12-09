@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="RAM-capped multi-provider and local/NAS sync engine with CLI and egui desktop app"
 arch=('x86_64')
 url="https://github.com/Aureustaur/SyncBear"
-license=('MIT')
+license=('Apache-2.0')
 depends=('dbus' 'gcc-libs' 'glibc' 'libsecret' 'openssl' 'wayland' 'libxkbcommon')
 makedepends=('cargo' 'rust')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
@@ -38,4 +38,5 @@ package() {
   install -Dm644 "packaging/syncbear.desktop" "${pkgdir}/usr/share/applications/syncbear.desktop"
   install -Dm644 "assets/syncbear-icon.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/syncbear.png"
   install -Dm644 "README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

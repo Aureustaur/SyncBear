@@ -418,31 +418,34 @@ impl SyncBearGui {
 
     fn add_or_update_pair_from_wizard(&mut self) {
         let target = self.build_wizard_target();
-        if self.target_kind == 0 && !self.nc_password.is_empty() {
-            if let Err(err) =
+        if self.target_kind == 0
+            && !self.nc_password.is_empty()
+            && let Err(err) =
                 credentials::set_nextcloud_password(&self.nc_url, &self.nc_user, &self.nc_password)
-            {
-                self.status_msg = format!("Keyring warning: {err}");
-            }
+        {
+            self.status_msg = format!("Keyring warning: {err}");
         }
-        if self.target_kind == 1 && !self.dropbox_token.is_empty() {
-            if let Err(err) = credentials::set_dropbox_token(None, &self.dropbox_token) {
-                self.status_msg = format!("Keyring warning: {err}");
-            }
+        if self.target_kind == 1
+            && !self.dropbox_token.is_empty()
+            && let Err(err) = credentials::set_dropbox_token(None, &self.dropbox_token)
+        {
+            self.status_msg = format!("Keyring warning: {err}");
         }
-        if self.target_kind == 2 && !self.gdrive_token.is_empty() {
-            if let Err(err) = credentials::set_gdrive_token(None, &self.gdrive_token) {
-                self.status_msg = format!("Keyring warning: {err}");
-            }
+        if self.target_kind == 2
+            && !self.gdrive_token.is_empty()
+            && let Err(err) = credentials::set_gdrive_token(None, &self.gdrive_token)
+        {
+            self.status_msg = format!("Keyring warning: {err}");
         }
-        if self.target_kind == 5 && !self.webdav_password.is_empty() {
-            if let Err(err) = credentials::set_webdav_password(
+        if self.target_kind == 5
+            && !self.webdav_password.is_empty()
+            && let Err(err) = credentials::set_webdav_password(
                 &self.webdav_url,
                 &self.webdav_user,
                 &self.webdav_password,
-            ) {
-                self.status_msg = format!("Keyring warning: {err}");
-            }
+            )
+        {
+            self.status_msg = format!("Keyring warning: {err}");
         }
 
         let direction = self.wizard_direction();
@@ -818,10 +821,10 @@ impl SyncBearGui {
                         if ui.button("Choose Folders…").clicked() {
                             pair_to_selective = Some(idx);
                         }
-                        if let Endpoint::Local { path } = &p.source {
-                            if ui.button("Open Folder").clicked() {
-                                open_folder_in_file_manager(&expand_tilde(path));
-                            }
+                        if let Endpoint::Local { path } = &p.source
+                            && ui.button("Open Folder").clicked()
+                        {
+                            open_folder_in_file_manager(&expand_tilde(path));
                         }
                         if ui.button("Delete").clicked() {
                             pair_to_delete = Some(idx);
@@ -1197,10 +1200,10 @@ impl SyncBearGui {
                         if ui.button("Keep Both").clicked() {
                             action = Some((rec.clone(), ConflictResolution::KeepBoth));
                         }
-                        if ui.button("Open Folder").clicked() {
-                            if let Some(parent) = rec.conflict_abs_path.parent() {
-                                open_folder_in_file_manager(parent);
-                            }
+                        if ui.button("Open Folder").clicked()
+                            && let Some(parent) = rec.conflict_abs_path.parent()
+                        {
+                            open_folder_in_file_manager(parent);
                         }
                     });
                 });
@@ -1436,11 +1439,11 @@ impl SyncBearGui {
                                         ctx.clone(),
                                     );
                                 }
-                            } else if matches!(self.target_kind, 0 | 1 | 2 | 5) {
-                                if ui.button("Browse Remote…").clicked() {
-                                    self.show_remote_browser = true;
-                                    self.request_remote_dir_list("");
-                                }
+                            } else if matches!(self.target_kind, 0 | 1 | 2 | 5)
+                                && ui.button("Browse Remote…").clicked()
+                            {
+                                self.show_remote_browser = true;
+                                self.request_remote_dir_list("");
                             }
                         });
                         ui.end_row();
@@ -1732,13 +1735,13 @@ impl SyncBearGui {
                     if ui.button("Select All").clicked() {
                         self.selective_excluded_draft.clear();
                     }
-                    if ui.button("Uncheck All").clicked() {
-                        if let Some(root_items) = snapshot.selective_tree.cache.get("") {
-                            self.selective_excluded_draft =
-                                root_items.iter().map(|c| c.name.clone()).collect();
-                            self.selective_excluded_draft.sort();
-                            self.selective_excluded_draft.dedup();
-                        }
+                    if ui.button("Uncheck All").clicked()
+                        && let Some(root_items) = snapshot.selective_tree.cache.get("")
+                    {
+                        self.selective_excluded_draft =
+                            root_items.iter().map(|c| c.name.clone()).collect();
+                        self.selective_excluded_draft.sort();
+                        self.selective_excluded_draft.dedup();
                     }
                     if ui.button("Exclude Server-Only").clicked() {
                         for (parent, items) in &snapshot.selective_tree.cache {

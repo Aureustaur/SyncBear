@@ -198,10 +198,10 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
     if raw == "~" {
         return dirs::home_dir().unwrap_or_else(|| path.to_path_buf());
     }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
     }
     path.to_path_buf()
 }
@@ -250,14 +250,13 @@ fn unescape_proc_mount_field(raw: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 3 < bytes.len() {
             let oct = &bytes[i + 1..i + 4];
-            if oct.iter().all(|b| (b'0'..=b'7').contains(b)) {
-                if let Ok(s) = std::str::from_utf8(oct) {
-                    if let Ok(val) = u8::from_str_radix(s, 8) {
-                        out.push(val);
-                        i += 4;
-                        continue;
-                    }
-                }
+            if oct.iter().all(|b| (b'0'..=b'7').contains(b))
+                && let Ok(s) = std::str::from_utf8(oct)
+                && let Ok(val) = u8::from_str_radix(s, 8)
+            {
+                out.push(val);
+                i += 4;
+                continue;
             }
         }
         out.push(bytes[i]);
@@ -305,10 +304,7 @@ pub fn is_mount_active(path: &Path) -> bool {
         || fstype.starts_with("fuse")
         || fstype == "9p"
         || fstype == "sshfs";
-    if (mp == "/" || mp == "/home") && !is_network_or_fuse {
-        return false;
-    }
-    true
+    !((mp == "/" || mp == "/home") && !is_network_or_fuse)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

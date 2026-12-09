@@ -178,26 +178,25 @@ impl GoogleDriveDriver {
                 .await
                 .map_err(|e| format!("Google Drive HTTP request failed: {e}"))?;
             let status = resp.status();
-            if status == StatusCode::TOO_MANY_REQUESTS
+            if (status == StatusCode::TOO_MANY_REQUESTS
                 || status == StatusCode::FORBIDDEN
-                || status.is_server_error()
+                || status.is_server_error())
+                && attempt < 4
             {
-                if attempt < 4 {
-                    let body_preview = resp.text().await.unwrap_or_default();
-                    let is_rate_limit = status == StatusCode::TOO_MANY_REQUESTS
-                        || status.is_server_error()
-                        || body_preview.contains("rateLimitExceeded")
-                        || body_preview.contains("userRateLimitExceeded")
-                        || body_preview.contains("quotaExceeded");
-                    if is_rate_limit {
-                        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-                        delay_secs = (delay_secs * 2).min(16);
-                        continue;
-                    }
-                    return Err(format!(
-                        "Google Drive returned HTTP {status}: {body_preview}"
-                    ));
+                let body_preview = resp.text().await.unwrap_or_default();
+                let is_rate_limit = status == StatusCode::TOO_MANY_REQUESTS
+                    || status.is_server_error()
+                    || body_preview.contains("rateLimitExceeded")
+                    || body_preview.contains("userRateLimitExceeded")
+                    || body_preview.contains("quotaExceeded");
+                if is_rate_limit {
+                    tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                    delay_secs = (delay_secs * 2).min(16);
+                    continue;
                 }
+                return Err(format!(
+                    "Google Drive returned HTTP {status}: {body_preview}"
+                ));
             }
             return Ok(resp);
         }

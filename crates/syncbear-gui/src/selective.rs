@@ -22,7 +22,8 @@ pub fn merge_local_and_remote_children(
     local: &[DirChild],
     remote: &[DirChild],
 ) -> Vec<MergedDirChild> {
-    let mut map: BTreeMap<(bool, String), (Option<&DirChild>, Option<&DirChild>)> = BTreeMap::new();
+    type ChildPair<'a> = (Option<&'a DirChild>, Option<&'a DirChild>);
+    let mut map: BTreeMap<(bool, String), ChildPair<'_>> = BTreeMap::new();
     for item in local {
         map.entry((!item.is_dir, item.name.clone())).or_default().0 = Some(item);
     }

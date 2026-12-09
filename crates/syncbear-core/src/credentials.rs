@@ -37,10 +37,10 @@ pub fn set_nextcloud_password(
 }
 
 pub fn get_nextcloud_password(base_url: &str, username: &str) -> Result<String, String> {
-    if let Ok(env_pw) = std::env::var("SYNCBEAR_NC_PASSWORD") {
-        if !env_pw.is_empty() {
-            return Ok(env_pw);
-        }
+    if let Ok(env_pw) = std::env::var("SYNCBEAR_NC_PASSWORD")
+        && !env_pw.is_empty()
+    {
+        return Ok(env_pw);
     }
     let key = nextcloud_account_key(base_url, username);
     let entry = Entry::new(SERVICE_NAME, &key).map_err(|e| format!("keyring init error: {e}"))?;
@@ -60,10 +60,10 @@ pub fn set_gdrive_token(account_label: Option<&str>, token: &str) -> Result<(), 
 }
 
 pub fn get_gdrive_token(account_label: Option<&str>) -> Result<String, String> {
-    if let Ok(tok) = std::env::var("SYNCBEAR_GDRIVE_TOKEN") {
-        if !tok.is_empty() {
-            return Ok(tok);
-        }
+    if let Ok(tok) = std::env::var("SYNCBEAR_GDRIVE_TOKEN")
+        && !tok.is_empty()
+    {
+        return Ok(tok);
     }
     let key = gdrive_account_key(account_label);
     let entry = Entry::new(SERVICE_NAME, &key).map_err(|e| format!("keyring init error: {e}"))?;
@@ -86,10 +86,10 @@ pub fn set_gdrive_refresh_token(
 }
 
 pub fn get_gdrive_refresh_token(account_label: Option<&str>) -> Option<String> {
-    if let Ok(tok) = std::env::var("SYNCBEAR_GDRIVE_REFRESH_TOKEN") {
-        if !tok.is_empty() {
-            return Some(tok);
-        }
+    if let Ok(tok) = std::env::var("SYNCBEAR_GDRIVE_REFRESH_TOKEN")
+        && !tok.is_empty()
+    {
+        return Some(tok);
     }
     let key = format!("{}:refresh", gdrive_account_key(account_label));
     Entry::new(SERVICE_NAME, &key)
@@ -143,10 +143,10 @@ pub fn get_gdrive_oauth_client(account_label: Option<&str>) -> Option<(String, O
 }
 
 pub fn get_dropbox_token(account_label: Option<&str>) -> Option<String> {
-    if let Ok(tok) = std::env::var("SYNCBEAR_DROPBOX_TOKEN") {
-        if !tok.is_empty() {
-            return Some(tok);
-        }
+    if let Ok(tok) = std::env::var("SYNCBEAR_DROPBOX_TOKEN")
+        && !tok.is_empty()
+    {
+        return Some(tok);
     }
     let key = dropbox_account_key(account_label);
     Entry::new(SERVICE_NAME, &key)
@@ -172,10 +172,10 @@ pub fn set_webdav_password(url: &str, username: &str, password: &str) -> Result<
 }
 
 pub fn get_webdav_password(url: &str, username: &str) -> Result<String, String> {
-    if let Ok(env_pw) = std::env::var("SYNCBEAR_WEBDAV_PASSWORD") {
-        if !env_pw.is_empty() {
-            return Ok(env_pw);
-        }
+    if let Ok(env_pw) = std::env::var("SYNCBEAR_WEBDAV_PASSWORD")
+        && !env_pw.is_empty()
+    {
+        return Ok(env_pw);
     }
     if username.trim().is_empty() {
         return Ok(String::new());

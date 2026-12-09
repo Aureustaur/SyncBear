@@ -326,12 +326,12 @@ fn print_preview(preview: &SyncPlanPreview) {
     }
 }
 
-fn select_pairs<'a>(
-    cfg: &'a AppConfig,
+fn select_pairs(
+    cfg: &AppConfig,
     name: Option<String>,
     all: bool,
     only_enabled_on_all: bool,
-) -> Vec<&'a SyncPair> {
+) -> Vec<&SyncPair> {
     if all {
         cfg.pairs
             .iter()
@@ -405,21 +405,21 @@ fn run_daemon(cfg: &AppConfig, interval_secs: u64) {
                     }
                 }
                 maybe_id = watch_rx.recv() => {
-                    if let Some(pair_id) = maybe_id {
-                        if let Some(pair) = cfg.pairs.iter().find(|p| p.id == pair_id && p.enabled) {
-                            let db_path = pair.db_path_override.as_deref().unwrap_or(&cfg.db_path);
-                            match run_sync_pair_async_with_options(
-                                db_path,
-                                pair,
-                                &pool,
-                                &cfg.delete_guard,
-                                None,
-                            )
-                            .await
-                            {
-                                Ok(report) => print_report(&report),
-                                Err(e) => eprintln!("[{}] watcher sync error: {e}", pair.name),
-                            }
+                    if let Some(pair_id) = maybe_id
+                        && let Some(pair) = cfg.pairs.iter().find(|p| p.id == pair_id && p.enabled)
+                    {
+                        let db_path = pair.db_path_override.as_deref().unwrap_or(&cfg.db_path);
+                        match run_sync_pair_async_with_options(
+                            db_path,
+                            pair,
+                            &pool,
+                            &cfg.delete_guard,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(report) => print_report(&report),
+                            Err(e) => eprintln!("[{}] watcher sync error: {e}", pair.name),
                         }
                     }
                 }

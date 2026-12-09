@@ -734,16 +734,16 @@ pub fn parse_propfind_xml(xml: &str, dav_prefix: &str) -> Result<Vec<NextcloudEn
                                 .iter()
                                 .find(|p| p.ok)
                                 .or_else(|| propstats.first());
-                            if let Some(ps) = chosen {
-                                if let Some(rel) = href_to_rel_path(&raw_href, dav_prefix) {
-                                    entries.push(NextcloudEntry {
-                                        rel_path: rel,
-                                        is_dir: ps.is_dir,
-                                        size: ps.size,
-                                        mtime_ms: ps.mtime_ms,
-                                        etag: ps.etag.clone(),
-                                    });
-                                }
+                            if let Some(ps) = chosen
+                                && let Some(rel) = href_to_rel_path(&raw_href, dav_prefix)
+                            {
+                                entries.push(NextcloudEntry {
+                                    rel_path: rel,
+                                    is_dir: ps.is_dir,
+                                    size: ps.size,
+                                    mtime_ms: ps.mtime_ms,
+                                    etag: ps.etag.clone(),
+                                });
                             }
                         }
                     }

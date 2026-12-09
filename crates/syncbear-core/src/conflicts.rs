@@ -139,8 +139,9 @@ pub fn scan_pair_conflicts(pair: &SyncPair) -> Vec<ConflictRecord> {
 
             if meta.is_dir() {
                 stack.push((child_rel, child_abs));
-            } else if meta.is_file() {
-                if let Some((original_rel_path, stamp)) = parse_conflict_filename(&child_rel) {
+            } else if meta.is_file()
+                && let Some((original_rel_path, stamp)) = parse_conflict_filename(&child_rel)
+            {
                     let original_abs_path = root.join(&original_rel_path);
                     let conflict_mtime_secs = meta
                         .modified()
@@ -162,7 +163,6 @@ pub fn scan_pair_conflicts(pair: &SyncPair) -> Vec<ConflictRecord> {
                         original_mtime_secs: orig_stats.map(|(_, mt)| mt),
                         stamp,
                     });
-                }
             }
         }
     }
@@ -243,11 +243,11 @@ pub fn resolve_conflict(
             if record.original_abs_path.exists() {
                 remove_or_trash(&record.original_abs_path, move_to_trash)?;
             }
-            if let Some(parent) = record.original_abs_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-                }
+            if let Some(parent) = record.original_abs_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
             }
             std::fs::rename(&record.conflict_abs_path, &record.original_abs_path).map_err(|e| {
                 format!(
