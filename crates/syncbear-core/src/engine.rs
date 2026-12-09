@@ -6,9 +6,22 @@ use crate::{
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
+
+/// Live transfer progress emitted during an active sync run.
+#[derive(Debug, Clone, Default)]
+pub struct SyncProgress {
+    pub pair_id: String,
+    pub current_file: String,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
 
 #[derive(Debug, Clone)]
 enum EngineOp {
@@ -138,6 +151,16 @@ pub async fn run_sync_pair_async(
     db_path: &Path,
     pair: &SyncPair,
     pool: &BufferPool,
+) -> Result<SyncReport, String> {
+    run_sync_pair_async_with_progress(db_path, pair, pool, None).await
+}
+
+/// Async entrypoint executing any `SyncPair` with optional live progress reporting.
+pub async fn run_sync_pair_async_with_progress(
+    db_path: &Path,
+    pair: &SyncPair,
+    pool: &BufferPool,
+    progress_tx: Option<mpsc::UnboundedSender<SyncProgress>>,
 ) -> Result<SyncReport, String> {
     let mut report = SyncReport {
         pair_id: pair.id.clone(),
@@ -414,7 +437,15 @@ pub async fn run_sync_pair_async(
         }
     }
 
-    let executed = execute_transfer_ops(transfer_ops, src_driver, dst_driver, pool.clone()).await?;
+    let executed = execute_transfer_ops(
+        &pair.id,
+        transfer_ops,
+        src_driver,
+        dst_driver,
+        pool.clone(),
+        progress_tx,
+    )
+    .await?;
 
     let db_path_w = db_path.to_path_buf();
     let pair_id_w = pair.id.clone();
@@ -548,23 +579,63 @@ pub async fn run_sync_pair_async(
 }
 
 async fn execute_transfer_ops(
+    pair_id: &str,
     ops: Vec<EngineOp>,
     src_driver: Arc<Box<dyn StorageDriver>>,
     dst_driver: Arc<Box<dyn StorageDriver>>,
     pool: BufferPool,
+    progress_tx: Option<mpsc::UnboundedSender<SyncProgress>>,
 ) -> Result<Vec<ExecutedEngineOp>, String> {
     if ops.is_empty() {
         return Ok(Vec::new());
     }
+    let files_total = ops.len();
+    let bytes_total: u64 = ops
+        .iter()
+        .map(|op| match op {
+            EngineOp::Upload { src_entry, .. } => src_entry.size.max(0) as u64,
+            EngineOp::Download { dst_entry, .. } => dst_entry.size.max(0) as u64,
+            EngineOp::ConflictCopyAndSync {
+                src_entry,
+                dst_entry,
+                ..
+            } => (src_entry.size.max(0) + dst_entry.size.max(0)) as u64,
+            _ => 0,
+        })
+        .sum();
+    let files_done = Arc::new(AtomicUsize::new(0));
+    let bytes_done = Arc::new(AtomicU64::new(0));
     let mut join_set: JoinSet<Result<ExecutedEngineOp, String>> = JoinSet::new();
 
     for op in ops {
         let s_drv = Arc::clone(&src_driver);
         let d_drv = Arc::clone(&dst_driver);
         let pool_c = pool.clone();
+        let tx_c = progress_tx.clone();
+        let pair_id_c = pair_id.to_string();
+        let files_done_c = Arc::clone(&files_done);
+        let bytes_done_c = Arc::clone(&bytes_done);
 
         join_set.spawn(async move {
-            match op {
+            let op_rel = match &op {
+                EngineOp::Upload { rel_path, .. }
+                | EngineOp::Download { rel_path, .. }
+                | EngineOp::ConflictCopyAndSync { rel_path, .. }
+                | EngineOp::DeleteLocal { rel_path, .. }
+                | EngineOp::DeleteRemote { rel_path, .. } => rel_path.clone(),
+                EngineOp::RefreshBaseline { .. } | EngineOp::PruneBaseline { .. } => String::new(),
+            };
+            if let Some(tx) = &tx_c {
+                let _ = tx.send(SyncProgress {
+                    pair_id: pair_id_c.clone(),
+                    current_file: op_rel.clone(),
+                    files_done: files_done_c.load(Ordering::Relaxed),
+                    files_total,
+                    bytes_done: bytes_done_c.load(Ordering::Relaxed),
+                    bytes_total,
+                });
+            }
+            let result: ExecutedEngineOp = match op {
                 EngineOp::Upload {
                     rel_path,
                     src_entry,
@@ -580,7 +651,7 @@ async fn execute_transfer_ops(
                     }
                     let remote_after = upload_res?;
                     debug!(rel = %rel_path, size = src_entry.size, "Uploaded file");
-                    Ok(ExecutedEngineOp::Uploaded {
+                    Ok::<ExecutedEngineOp, String>(ExecutedEngineOp::Uploaded {
                         rel_path,
                         bytes: src_entry.size.max(0) as u64,
                         local_size: src_entry.size,
@@ -595,9 +666,15 @@ async fn execute_transfer_ops(
                     dst_entry,
                     src_existing,
                 } => {
-                    let (bytes, local_size, local_mtime) =
-                        transfer_to_driver(&**s_drv, &**d_drv, &rel_path, &dst_entry, src_existing.as_ref(), &pool_c)
-                            .await?;
+                    let (bytes, local_size, local_mtime) = transfer_to_driver(
+                        &**s_drv,
+                        &**d_drv,
+                        &rel_path,
+                        &dst_entry,
+                        src_existing.as_ref(),
+                        &pool_c,
+                    )
+                    .await?;
                     debug!(rel = %rel_path, bytes, "Downloaded file");
                     Ok(ExecutedEngineOp::Downloaded {
                         rel_path,
@@ -619,7 +696,6 @@ async fn execute_transfer_ops(
                     let mut total_bytes = 0u64;
                     let (local_size, local_mtime, remote_size, remote_mtime_ms, remote_etag) =
                         if winner_is_src {
-                            // Save remote version to conflict path on source, then upload source -> target.
                             let (b1, _, _) = transfer_to_driver(
                                 &**s_drv,
                                 &**d_drv,
@@ -649,7 +725,6 @@ async fn execute_transfer_ops(
                                 remote_after.etag,
                             )
                         } else {
-                            // Save source version to conflict path on source, then download target -> source.
                             let (src_local_path, temp_stage) =
                                 materialize_from_driver(&**s_drv, &src_entry, &pool_c).await?;
                             let c_res = s_drv
@@ -695,7 +770,26 @@ async fn execute_transfer_ops(
                 EngineOp::RefreshBaseline { .. } | EngineOp::PruneBaseline { .. } => {
                     unreachable!("metadata ops filtered out")
                 }
+            }?;
+            let op_bytes = match &result {
+                ExecutedEngineOp::Uploaded { bytes, .. }
+                | ExecutedEngineOp::Downloaded { bytes, .. }
+                | ExecutedEngineOp::ConflictResolved { bytes, .. } => *bytes,
+                _ => 0,
+            };
+            let done_cnt = files_done_c.fetch_add(1, Ordering::Relaxed) + 1;
+            let done_b = bytes_done_c.fetch_add(op_bytes, Ordering::Relaxed) + op_bytes;
+            if let Some(tx) = &tx_c {
+                let _ = tx.send(SyncProgress {
+                    pair_id: pair_id_c,
+                    current_file: op_rel,
+                    files_done: done_cnt,
+                    files_total,
+                    bytes_done: done_b,
+                    bytes_total,
+                });
             }
+            Ok(result)
         });
     }
 

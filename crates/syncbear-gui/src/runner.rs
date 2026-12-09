@@ -7,8 +7,8 @@ use syncbear_core::providers::nextcloud::NextcloudClient;
 use syncbear_core::providers::StorageDriver;
 use syncbear_core::timeparse::format_utc_compact;
 use syncbear_core::{
-    list_endpoint_subdirs, run_sync_pair_async, test_endpoint_connection, AppConfig, BufferPool,
-    Endpoint, SyncPair, SyncReport,
+    list_endpoint_subdirs, run_sync_pair_async_with_progress, start_pair_watcher,
+    test_endpoint_connection, AppConfig, BufferPool, Endpoint, SyncPair, SyncProgress, SyncReport,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -57,6 +57,7 @@ pub struct RunnerSnapshot {
     pub global_paused: bool,
     pub syncing_all: bool,
     pub pair_statuses: HashMap<String, PairRuntimeStatus>,
+    pub active_progress: HashMap<String, SyncProgress>,
     pub activity_log: VecDeque<ActivityEntry>,
     pub last_global_msg: String,
     pub test_connection_result: Option<Result<String, String>>,
@@ -68,6 +69,7 @@ pub struct RunnerSnapshot {
 pub enum RunnerCommand {
     SyncAll,
     SyncPair(String),
+    ReloadConfig,
     SetPaused(bool),
     ClearActivity,
     TestEndpoint {
@@ -112,10 +114,14 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                 .expect("failed to build background tokio runtime");
 
             rt.block_on(async move {
+                let (watch_tx, mut watch_rx) = mpsc::unbounded_channel::<String>();
+                let mut _watcher = {
+                    let cfg_snap = cfg_clone.read().expect("cfg lock").clone();
+                    start_pair_watcher(&cfg_snap.pairs, Duration::from_secs(2), watch_tx.clone()).ok()
+                };
+
                 let mut ticker = tokio::time::interval(Duration::from_secs(60));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                // Consume immediate first tick so launch doesn't hammer remotes before user checks UI,
-                // unless user clicks Sync All or waits 60s.
                 ticker.tick().await;
 
                 loop {
@@ -126,6 +132,14 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                 run_all_pairs(&cfg_clone, &status_tx, &ctx).await;
                             }
                         }
+                        maybe_dirty = watch_rx.recv() => {
+                            if let Some(pair_id) = maybe_dirty {
+                                let paused = status_tx.borrow().global_paused;
+                                if !paused {
+                                    run_single_pair_by_id(&cfg_clone, &pair_id, &status_tx, &ctx).await;
+                                }
+                            }
+                        }
                         cmd = cmd_rx.recv() => {
                             match cmd {
                                 Some(RunnerCommand::SyncAll) => {
@@ -133,6 +147,14 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                 }
                                 Some(RunnerCommand::SyncPair(pair_id)) => {
                                     run_single_pair_by_id(&cfg_clone, &pair_id, &status_tx, &ctx).await;
+                                }
+                                Some(RunnerCommand::ReloadConfig) => {
+                                    let cfg_snap = cfg_clone.read().expect("cfg lock").clone();
+                                    _watcher = start_pair_watcher(
+                                        &cfg_snap.pairs,
+                                        Duration::from_secs(2),
+                                        watch_tx.clone(),
+                                    ).ok();
                                 }
                                 Some(RunnerCommand::SetPaused(paused)) => {
                                     status_tx.send_modify(|s| {
@@ -383,7 +405,20 @@ async fn execute_pair_with_status(
     };
 
     let db_path = pair.db_path_override.as_deref().unwrap_or(&cfg.db_path);
-    let outcome = run_sync_pair_async(db_path, pair, &pool).await;
+    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<SyncProgress>();
+    let status_tx_prog = status_tx.clone();
+    let ctx_prog = ctx.clone();
+    let prog_task = tokio::spawn(async move {
+        while let Some(prog) = prog_rx.recv().await {
+            status_tx_prog.send_modify(|s| {
+                s.active_progress.insert(prog.pair_id.clone(), prog);
+            });
+            ctx_prog.request_repaint();
+        }
+    });
+
+    let outcome = run_sync_pair_async_with_progress(db_path, pair, &pool, Some(prog_tx)).await;
+    let _ = prog_task.await;
 
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -392,6 +427,7 @@ async fn execute_pair_with_status(
     let stamp = format_utc_compact(now_secs);
 
     status_tx.send_modify(|s| {
+        s.active_progress.remove(&pair.id);
         let runtime = match outcome {
             Ok(report) => status_from_report(&report),
             Err(err) => PairRuntimeStatus {

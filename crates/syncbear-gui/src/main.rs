@@ -335,6 +335,7 @@ impl SyncBearGui {
         match self.cfg.save(&self.cfg_path) {
             Ok(()) => {
                 *self.runner.shared_cfg.write().expect("cfg lock") = self.cfg.clone();
+                let _ = self.runner.cmd_tx.send(RunnerCommand::ReloadConfig);
                 self.status_msg = format!("Saved config ({})", self.cfg_path.display());
             }
             Err(e) => self.status_msg = format!("Error: {e}"),
@@ -526,6 +527,22 @@ impl SyncBearGui {
                             .small()
                             .color(self.applied_theme.muted_text),
                     );
+
+                    if let Some(prog) = snapshot.active_progress.get(&p.id) {
+                        let frac = if prog.bytes_total > 0 {
+                            (prog.bytes_done as f32 / prog.bytes_total as f32).clamp(0.0, 1.0)
+                        } else if prog.files_total > 0 {
+                            (prog.files_done as f32 / prog.files_total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(frac).text(format!(
+                                "{}/{} files • {}",
+                                prog.files_done, prog.files_total, prog.current_file
+                            )),
+                        );
+                    }
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {

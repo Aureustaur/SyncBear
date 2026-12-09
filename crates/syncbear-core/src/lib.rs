@@ -2,11 +2,15 @@ pub mod credentials;
 pub mod engine;
 pub mod providers;
 pub mod timeparse;
+pub mod watcher;
 
-pub use engine::{run_sync_pair, run_sync_pair_async};
+pub use engine::{
+    run_sync_pair, run_sync_pair_async, run_sync_pair_async_with_progress, SyncProgress,
+};
 pub use providers::{
     build_driver, list_endpoint_subdirs, test_endpoint_connection, FileEntry, StorageDriver,
 };
+pub use watcher::{start_pair_watcher, PairWatcherHandle};
 
 static INIT_RUSTLS: std::sync::Once = std::sync::Once::new();
 
