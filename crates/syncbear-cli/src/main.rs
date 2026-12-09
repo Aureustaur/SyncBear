@@ -2,8 +2,9 @@ use clap::{Parser, Subcommand};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use syncbear_core::{
-    install_autostart_service, is_autostart_installed, open_state_db, remove_autostart_service,
-    systemd_unit_path, AppConfig, Endpoint, RamBudget, SyncDirection, SyncPair,
+    expand_tilde, install_autostart_service, is_autostart_installed, open_state_db,
+    remove_autostart_service, run_local_or_nas_pair_with_budget, systemd_unit_path, AppConfig,
+    Endpoint, RamBudget, SyncDirection, SyncPair, SyncReport,
 };
 
 #[derive(Parser)]
@@ -38,7 +39,13 @@ enum Commands {
 #[derive(Subcommand)]
 enum PairAction {
     List,
-    Run { name: String },
+    Run {
+        /// Pair ID or name (omit when passing --all)
+        name: Option<String>,
+        /// Run all enabled sync pairs
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -88,7 +95,7 @@ fn run_wizard(force_advanced: bool) {
 
     println!("=== SyncBear Setup Wizard ===");
     let pair_name = prompt_line("Sync pair name", "Nextcloud Docs");
-    let local_path = PathBuf::from(prompt_line("Local folder path", "~/SyncBear/Docs"));
+    let local_path = expand_tilde(&PathBuf::from(prompt_line("Local folder path", "~/SyncBear/Docs")));
 
     println!("Target type: 1=nextcloud  2=dropbox  3=google_drive  4=nas_smb  5=local");
     let kind = prompt_line("Choose target (1-5)", "1");
@@ -108,7 +115,7 @@ fn run_wizard(force_advanced: bool) {
             require_mount: prompt_bool("Pause safely if unmounted?", true),
         },
         "5" => Endpoint::Local {
-            path: PathBuf::from(prompt_line("Secondary local path", "/tmp/syncbear-target")),
+            path: expand_tilde(&PathBuf::from(prompt_line("Secondary local path", "/tmp/syncbear-target"))),
         },
         _ => Endpoint::Nextcloud {
             base_url: prompt_line("Nextcloud URL", "https://cloud.example.com"),
@@ -172,6 +179,27 @@ fn run_wizard(force_advanced: bool) {
     }
 }
 
+fn print_report(report: &SyncReport) {
+    if let Some(reason) = &report.paused_reason {
+        println!("[{}] PAUSED: {}", report.pair_name, reason);
+        return;
+    }
+    println!(
+        "[{}] uploaded={} downloaded={} deleted_local={} deleted_remote={} skipped={} conflicts={} bytes={}",
+        report.pair_name,
+        report.uploaded,
+        report.downloaded,
+        report.deleted_local,
+        report.deleted_remote,
+        report.skipped,
+        report.conflicts,
+        report.bytes_transferred,
+    );
+    for w in &report.warnings {
+        eprintln!("  warning: {w}");
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     let cfg_path = AppConfig::default_config_path();
@@ -207,7 +235,47 @@ fn main() {
                     }
                 }
             }
-            PairAction::Run { name } => println!("Queued sync run for pair: {name}"),
+            PairAction::Run { name, all } => {
+                let targets: Vec<&SyncPair> = if all {
+                    cfg.pairs.iter().filter(|p| p.enabled).collect()
+                } else if let Some(ref target_name) = name {
+                    cfg.pairs
+                        .iter()
+                        .filter(|p| p.id == *target_name || p.name.eq_ignore_ascii_case(target_name))
+                        .collect()
+                } else {
+                    eprintln!("Provide a pair name/id or pass --all");
+                    std::process::exit(2);
+                };
+
+                if targets.is_empty() {
+                    eprintln!("No matching sync pairs found.");
+                    std::process::exit(1);
+                }
+
+                let mut had_error = false;
+                for pair in targets {
+                    let db_path = pair.db_path_override.as_deref().unwrap_or(&cfg.db_path);
+                    let conn = match open_state_db(db_path) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!("[{}] failed to open DB {}: {e}", pair.name, db_path.display());
+                            had_error = true;
+                            continue;
+                        }
+                    };
+                    match run_local_or_nas_pair_with_budget(&conn, pair, &budget) {
+                        Ok(report) => print_report(&report),
+                        Err(e) => {
+                            eprintln!("[{}] sync failed: {e}", pair.name);
+                            had_error = true;
+                        }
+                    }
+                }
+                if had_error {
+                    std::process::exit(1);
+                }
+            }
         },
         Commands::Autostart { action } => match action {
             AutostartAction::Enable => {
