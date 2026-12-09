@@ -1,0 +1,316 @@
+use eframe::egui;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use syncbear_core::providers::gdrive::GoogleDriveDriver;
+use syncbear_core::providers::nextcloud::NextcloudClient;
+use syncbear_core::providers::StorageDriver;
+use syncbear_core::{
+    run_sync_pair_async, test_endpoint_connection, AppConfig, BufferPool, Endpoint, SyncPair,
+    SyncReport,
+};
+use tokio::sync::{mpsc, watch};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairRunState {
+    Idle,
+    Syncing,
+    Synced,
+    Paused,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct PairRuntimeStatus {
+    pub state: PairRunState,
+    pub last_message: String,
+}
+
+impl Default for PairRuntimeStatus {
+    fn default() -> Self {
+        Self {
+            state: PairRunState::Idle,
+            last_message: "Waiting for first sync".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunnerSnapshot {
+    pub global_paused: bool,
+    pub syncing_all: bool,
+    pub pair_statuses: HashMap<String, PairRuntimeStatus>,
+    pub last_global_msg: String,
+    pub test_connection_result: Option<Result<String, String>>,
+    pub testing_connection: bool,
+}
+
+#[derive(Debug)]
+pub enum RunnerCommand {
+    SyncAll,
+    SyncPair(String),
+    SetPaused(bool),
+    TestEndpoint {
+        endpoint: Endpoint,
+        nc_password: Option<String>,
+        gdrive_token: Option<String>,
+    },
+    Shutdown,
+}
+
+pub struct RunnerHandle {
+    pub cmd_tx: mpsc::UnboundedSender<RunnerCommand>,
+    pub status_rx: watch::Receiver<RunnerSnapshot>,
+    pub shared_cfg: Arc<RwLock<AppConfig>>,
+}
+
+pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle {
+    let shared_cfg = Arc::new(RwLock::new(initial_cfg.clone()));
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<RunnerCommand>();
+    let initial_snapshot = RunnerSnapshot {
+        last_global_msg: "Background runner ready".into(),
+        ..Default::default()
+    };
+    let (status_tx, status_rx) = watch::channel(initial_snapshot);
+    let cfg_clone = Arc::clone(&shared_cfg);
+
+    let worker_threads = initial_cfg.ram_budget.worker_threads.clamp(1, 64);
+
+    std::thread::Builder::new()
+        .name("syncbear-runner".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(worker_threads)
+                .enable_all()
+                .build()
+                .expect("failed to build background tokio runtime");
+
+            rt.block_on(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                // Consume immediate first tick so launch doesn't hammer remotes before user checks UI,
+                // unless user clicks Sync All or waits 60s.
+                ticker.tick().await;
+
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => {
+                            let paused = status_tx.borrow().global_paused;
+                            if !paused {
+                                run_all_pairs(&cfg_clone, &status_tx, &ctx).await;
+                            }
+                        }
+                        cmd = cmd_rx.recv() => {
+                            match cmd {
+                                Some(RunnerCommand::SyncAll) => {
+                                    run_all_pairs(&cfg_clone, &status_tx, &ctx).await;
+                                }
+                                Some(RunnerCommand::SyncPair(pair_id)) => {
+                                    run_single_pair_by_id(&cfg_clone, &pair_id, &status_tx, &ctx).await;
+                                }
+                                Some(RunnerCommand::SetPaused(paused)) => {
+                                    status_tx.send_modify(|s| {
+                                        s.global_paused = paused;
+                                        s.last_global_msg = if paused {
+                                            "Background sync paused".into()
+                                        } else {
+                                            "Background sync resumed".into()
+                                        };
+                                    });
+                                    ctx.request_repaint();
+                                }
+                                Some(RunnerCommand::TestEndpoint {
+                                    endpoint,
+                                    nc_password,
+                                    gdrive_token,
+                                }) => {
+                                    status_tx.send_modify(|s| {
+                                        s.testing_connection = true;
+                                        s.test_connection_result = None;
+                                    });
+                                    ctx.request_repaint();
+
+                                    let res = test_endpoint_with_override(
+                                        &endpoint,
+                                        nc_password,
+                                        gdrive_token,
+                                    )
+                                    .await;
+                                    status_tx.send_modify(|s| {
+                                        s.testing_connection = false;
+                                        s.test_connection_result = Some(res);
+                                    });
+                                    ctx.request_repaint();
+                                }
+                                Some(RunnerCommand::Shutdown) | None => {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        })
+        .expect("failed to spawn syncbear-runner thread");
+
+    RunnerHandle {
+        cmd_tx,
+        status_rx,
+        shared_cfg,
+    }
+}
+
+async fn test_endpoint_with_override(
+    endpoint: &Endpoint,
+    nc_password: Option<String>,
+    gdrive_token: Option<String>,
+) -> Result<String, String> {
+    if let (
+        Endpoint::Nextcloud {
+            base_url,
+            remote_path,
+            username,
+        },
+        Some(pw),
+    ) = (endpoint, nc_password.filter(|p| !p.is_empty()))
+    {
+        let client = NextcloudClient::with_password(base_url, remote_path, username, pw)?;
+        return client.test_connection().await;
+    }
+    if let (
+        Endpoint::GoogleDrive {
+            folder_id,
+            remote_path,
+            account_label,
+        },
+        Some(tok),
+    ) = (endpoint, gdrive_token.filter(|t| !t.is_empty()))
+    {
+        let drv = GoogleDriveDriver::with_token(
+            folder_id.clone(),
+            remote_path.clone(),
+            account_label.clone(),
+            Some(tok),
+        )?;
+        return drv.test_connection().await;
+    }
+    test_endpoint_connection(endpoint).await
+}
+
+async fn run_all_pairs(
+    shared_cfg: &Arc<RwLock<AppConfig>>,
+    status_tx: &watch::Sender<RunnerSnapshot>,
+    ctx: &egui::Context,
+) {
+    let cfg_snapshot = shared_cfg.read().expect("cfg lock").clone();
+    let enabled_pairs: Vec<SyncPair> = cfg_snapshot
+        .pairs
+        .iter()
+        .filter(|p| p.enabled)
+        .cloned()
+        .collect();
+
+    if enabled_pairs.is_empty() {
+        return;
+    }
+
+    status_tx.send_modify(|s| {
+        s.syncing_all = true;
+        s.last_global_msg = format!("Syncing {} enabled pair(s)...", enabled_pairs.len());
+    });
+    ctx.request_repaint();
+
+    for pair in enabled_pairs {
+        execute_pair_with_status(&cfg_snapshot, &pair, status_tx, ctx).await;
+    }
+
+    status_tx.send_modify(|s| {
+        s.syncing_all = false;
+        s.last_global_msg = "Sync cycle complete".into();
+    });
+    ctx.request_repaint();
+}
+
+async fn run_single_pair_by_id(
+    shared_cfg: &Arc<RwLock<AppConfig>>,
+    pair_id: &str,
+    status_tx: &watch::Sender<RunnerSnapshot>,
+    ctx: &egui::Context,
+) {
+    let cfg_snapshot = shared_cfg.read().expect("cfg lock").clone();
+    let Some(pair) = cfg_snapshot.pairs.iter().find(|p| p.id == pair_id).cloned() else {
+        return;
+    };
+    execute_pair_with_status(&cfg_snapshot, &pair, status_tx, ctx).await;
+}
+
+async fn execute_pair_with_status(
+    cfg: &AppConfig,
+    pair: &SyncPair,
+    status_tx: &watch::Sender<RunnerSnapshot>,
+    ctx: &egui::Context,
+) {
+    status_tx.send_modify(|s| {
+        s.pair_statuses.insert(
+            pair.id.clone(),
+            PairRuntimeStatus {
+                state: PairRunState::Syncing,
+                last_message: "Syncing...".into(),
+            },
+        );
+    });
+    ctx.request_repaint();
+
+    let pool = match BufferPool::from_budget(&cfg.ram_budget) {
+        Ok(p) => p,
+        Err(err) => {
+            status_tx.send_modify(|s| {
+                s.pair_statuses.insert(
+                    pair.id.clone(),
+                    PairRuntimeStatus {
+                        state: PairRunState::Error,
+                        last_message: format!("Invalid RAM budget: {err}"),
+                    },
+                );
+            });
+            ctx.request_repaint();
+            return;
+        }
+    };
+
+    let db_path = pair.db_path_override.as_deref().unwrap_or(&cfg.db_path);
+    let outcome = run_sync_pair_async(db_path, pair, &pool).await;
+
+    status_tx.send_modify(|s| {
+        let runtime = match outcome {
+            Ok(report) => status_from_report(&report),
+            Err(err) => PairRuntimeStatus {
+                state: PairRunState::Error,
+                last_message: err,
+            },
+        };
+        s.pair_statuses.insert(pair.id.clone(), runtime);
+    });
+    ctx.request_repaint();
+}
+
+fn status_from_report(r: &SyncReport) -> PairRuntimeStatus {
+    if let Some(reason) = &r.paused_reason {
+        return PairRuntimeStatus {
+            state: PairRunState::Paused,
+            last_message: reason.clone(),
+        };
+    }
+    PairRuntimeStatus {
+        state: PairRunState::Synced,
+        last_message: format!(
+            "up={} down={} del={} skip={} conflicts={} ({} B)",
+            r.uploaded,
+            r.downloaded,
+            r.deleted_local + r.deleted_remote,
+            r.skipped,
+            r.conflicts,
+            r.bytes_transferred
+        ),
+    }
+}

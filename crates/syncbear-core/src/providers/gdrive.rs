@@ -74,13 +74,22 @@ impl GoogleDriveDriver {
         remote_path: String,
         account_label: Option<String>,
     ) -> Result<Self, String> {
+        Self::with_token(folder_id, remote_path, account_label, None)
+    }
+
+    pub fn with_token(
+        folder_id: Option<String>,
+        remote_path: String,
+        account_label: Option<String>,
+        token_override: Option<String>,
+    ) -> Result<Self, String> {
         let http = build_http_client()?;
         Ok(Self {
             http,
             folder_id: folder_id.filter(|s| !s.trim().is_empty()),
             remote_path: normalize_path(&remote_path),
             account_label,
-            cached_token: Arc::new(Mutex::new(None)),
+            cached_token: Arc::new(Mutex::new(token_override.filter(|t| !t.trim().is_empty()))),
             folder_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
