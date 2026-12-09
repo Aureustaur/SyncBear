@@ -27,6 +27,7 @@ pub trait StorageDriver: Send + Sync {
     }
     async fn check_ready(&self) -> Result<(), String>;
     async fn test_connection(&self) -> Result<String, String>;
+    async fn list_subdirs(&self, rel_dir: &str) -> Result<Vec<String>, String>;
     async fn list_files(&self, ignores: &[String]) -> Result<Vec<FileEntry>, String>;
     async fn download_to_local(
         &self,
@@ -84,6 +85,31 @@ impl StorageDriver for LocalFsDriver {
     async fn test_connection(&self) -> Result<String, String> {
         self.check_ready().await?;
         Ok(format!("Ready: {}", self.root.display()))
+    }
+
+    async fn list_subdirs(&self, rel_dir: &str) -> Result<Vec<String>, String> {
+        let clean = rel_dir.trim_matches('/');
+        let target = if clean.is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(clean)
+        };
+        tokio::task::spawn_blocking(move || {
+            let mut dirs = Vec::new();
+            let entries = std::fs::read_dir(&target)
+                .map_err(|e| format!("read_dir {}: {e}", target.display()))?;
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    if let Some(name) = entry.file_name().to_str() {
+                        dirs.push(name.to_string());
+                    }
+                }
+            }
+            dirs.sort();
+            Ok(dirs)
+        })
+        .await
+        .map_err(|e| format!("list_subdirs task failed: {e}"))?
     }
 
     async fn list_files(&self, ignores: &[String]) -> Result<Vec<FileEntry>, String> {
@@ -190,6 +216,10 @@ impl StorageDriver for NextcloudDriver {
         self.client()?.test_connection().await
     }
 
+    async fn list_subdirs(&self, rel_dir: &str) -> Result<Vec<String>, String> {
+        self.client()?.list_subdirs(rel_dir).await
+    }
+
     async fn list_files(&self, ignores: &[String]) -> Result<Vec<FileEntry>, String> {
         let client = self.client()?;
         let entries = client.list_remote(ignores).await?;
@@ -286,4 +316,38 @@ pub fn build_driver(endpoint: &Endpoint) -> Result<Box<dyn StorageDriver>, Strin
 pub async fn test_endpoint_connection(endpoint: &Endpoint) -> Result<String, String> {
     let driver = build_driver(endpoint)?;
     driver.test_connection().await
+}
+
+pub async fn list_endpoint_subdirs(
+    endpoint: &Endpoint,
+    rel_dir: &str,
+) -> Result<Vec<String>, String> {
+    let driver = build_driver(endpoint)?;
+    driver.list_subdirs(rel_dir).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_local_list_subdirs() {
+        let root = std::env::temp_dir().join(format!("syncbear-subdirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::create_dir_all(root.join("beta/nested")).unwrap();
+        std::fs::write(root.join("file.txt"), b"hi").unwrap();
+
+        let drv = build_driver(&Endpoint::Local { path: root.clone() }).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let top = rt.block_on(drv.list_subdirs("")).unwrap();
+        assert_eq!(top, vec!["alpha", "beta"]);
+        let sub = rt.block_on(drv.list_subdirs("beta")).unwrap();
+        assert_eq!(sub, vec!["nested"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

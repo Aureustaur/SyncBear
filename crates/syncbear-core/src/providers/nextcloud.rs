@@ -166,6 +166,27 @@ impl NextcloudClient {
         }
     }
 
+    pub async fn list_subdirs(&self, rel_dir: &str) -> Result<Vec<String>, String> {
+        let base_parsed = Url::parse(&self.base_url).map_err(|e| e.to_string())?;
+        let base_path_prefix = base_parsed.path().trim_end_matches('/');
+        let dav_prefix = if base_path_prefix.is_empty() {
+            self.dav_root_path()
+        } else {
+            format!("{base_path_prefix}{}", self.dav_root_path())
+        };
+        let clean_dir = normalize_rel_path(rel_dir);
+        let entries = self.propfind_dir(&clean_dir, &dav_prefix).await?;
+        let mut dirs: Vec<String> = entries
+            .into_iter()
+            .filter(|e| e.is_dir && !e.rel_path.is_empty() && e.rel_path != clean_dir)
+            .filter_map(|e| e.rel_path.rsplit('/').next().map(|s| s.to_string()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        Ok(dirs)
+    }
+
     pub async fn list_remote(&self, ignores: &[String]) -> Result<Vec<NextcloudEntry>, String> {
         let mut results = Vec::new();
         let mut queue = VecDeque::new();

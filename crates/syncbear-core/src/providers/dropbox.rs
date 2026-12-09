@@ -46,6 +46,10 @@ impl StorageDriver for DropboxDriver {
         Err(self.unconfigured_err())
     }
 
+    async fn list_subdirs(&self, _rel_dir: &str) -> Result<Vec<String>, String> {
+        Err(self.unconfigured_err())
+    }
+
     async fn list_files(&self, _ignores: &[String]) -> Result<Vec<FileEntry>, String> {
         Err(self.unconfigured_err())
     }

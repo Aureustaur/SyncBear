@@ -8,6 +8,7 @@ dirs = "7.0.0"
 eframe = "0.38.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 ksni = { version = "0.3", features = ["blocking"] }
+rfd = "0.18.0"
 syncbear-core = { version = "0.1.0", path = "../syncbear-core" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
 zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }

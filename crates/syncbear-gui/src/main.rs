@@ -1,7 +1,12 @@
 mod assets;
+mod dialogs;
 mod runner;
 mod theme;
 mod tray;
+
+use dialogs::{
+    open_folder_in_file_manager, pick_db_file_async, pick_folder_async, DialogResult, DialogTarget,
+};
 
 use eframe::egui;
 use ksni::blocking::Handle as TrayHandle;
@@ -31,6 +36,8 @@ struct SyncBearGui {
     last_tray_paused: bool,
     active_tab: ActiveTab,
     show_wizard: bool,
+    editing_pair_idx: Option<usize>,
+    show_remote_browser: bool,
     pair_name: String,
     local_dir: String,
     target_kind: usize,
@@ -49,6 +56,8 @@ struct SyncBearGui {
     runner: RunnerHandle,
     tray_rx: Receiver<TrayEvent>,
     tray_handle: Option<TrayHandle<SyncBearTray>>,
+    dialog_tx: mpsc::Sender<DialogResult>,
+    dialog_rx: Receiver<DialogResult>,
     logo_texture: Option<egui::TextureHandle>,
     sys_theme: SystemThemeSnapshot,
     applied_theme: AppliedTheme,
@@ -71,6 +80,7 @@ impl SyncBearGui {
         let runner = spawn_runner(cfg.clone(), cc.egui_ctx.clone());
         let (tray_tx, tray_rx) = mpsc::channel();
         let tray_handle = spawn_tray(tray_tx, cc.egui_ctx.clone());
+        let (dialog_tx, dialog_rx) = mpsc::channel();
         let logo_texture = assets::load_logo_color_image().map(|img| {
             cc.egui_ctx
                 .load_texture("syncbear-logo", img, egui::TextureOptions::LINEAR)
@@ -91,6 +101,8 @@ impl SyncBearGui {
             last_tray_paused: false,
             active_tab: ActiveTab::Pairs,
             show_wizard: false,
+            editing_pair_idx: None,
+            show_remote_browser: false,
             pair_name: "Nextcloud Docs".into(),
             local_dir: default_local,
             target_kind: 0,
@@ -104,6 +116,8 @@ impl SyncBearGui {
             runner,
             tray_rx,
             tray_handle,
+            dialog_tx,
+            dialog_rx,
             logo_texture,
             sys_theme,
             applied_theme,
@@ -149,7 +163,105 @@ impl SyncBearGui {
         }
     }
 
-    fn add_pair_from_wizard(&mut self) {
+    fn open_new_pair_wizard(&mut self) {
+        self.editing_pair_idx = None;
+        self.pair_name = "Nextcloud Docs".into();
+        self.target_kind = 0;
+        self.direction_idx = 0;
+        self.remote_or_mount = "/SyncBear".into();
+        self.nc_password.clear();
+        self.gdrive_token.clear();
+        self.show_wizard = true;
+    }
+
+    fn open_edit_pair_wizard(&mut self, idx: usize) {
+        let Some(pair) = self.cfg.pairs.get(idx).cloned() else {
+            return;
+        };
+        self.editing_pair_idx = Some(idx);
+        self.pair_name = pair.name;
+        self.direction_idx = match pair.direction {
+            SyncDirection::Bidirectional => 0,
+            SyncDirection::UploadOnly => 1,
+            SyncDirection::DownloadOnly => 2,
+        };
+        if let Endpoint::Local { path } = pair.source {
+            self.local_dir = path.to_string_lossy().to_string();
+        }
+        match pair.target {
+            Endpoint::Nextcloud {
+                base_url,
+                remote_path,
+                username,
+            } => {
+                self.target_kind = 0;
+                self.nc_url = base_url;
+                self.nc_user = username;
+                self.remote_or_mount = remote_path;
+            }
+            Endpoint::Dropbox { root_path, .. } => {
+                self.target_kind = 1;
+                self.remote_or_mount = root_path;
+            }
+            Endpoint::GoogleDrive {
+                folder_id,
+                remote_path,
+                ..
+            } => {
+                self.target_kind = 2;
+                self.gdrive_folder_id = folder_id.unwrap_or_default();
+                self.remote_or_mount = remote_path;
+            }
+            Endpoint::NasSmb { mount_path, .. } => {
+                self.target_kind = 3;
+                self.remote_or_mount = mount_path.to_string_lossy().to_string();
+            }
+            Endpoint::Local { path } => {
+                self.target_kind = 4;
+                self.remote_or_mount = path.to_string_lossy().to_string();
+            }
+        }
+        self.nc_password.clear();
+        self.gdrive_token.clear();
+        self.show_wizard = true;
+    }
+
+    fn build_remote_root_endpoint(&self) -> Endpoint {
+        match self.target_kind {
+            2 => Endpoint::GoogleDrive {
+                folder_id: None,
+                remote_path: "/".into(),
+                account_label: None,
+            },
+            _ => Endpoint::Nextcloud {
+                base_url: self.nc_url.trim().to_string(),
+                remote_path: "/".into(),
+                username: self.nc_user.trim().to_string(),
+            },
+        }
+    }
+
+    fn request_remote_dir_list(&self, rel_dir: &str) {
+        let endpoint = self.build_remote_root_endpoint();
+        let nc_password = if self.target_kind == 0 && !self.nc_password.is_empty() {
+            Some(self.nc_password.clone())
+        } else {
+            None
+        };
+        let gdrive_token = if self.target_kind == 2 && !self.gdrive_token.is_empty() {
+            Some(self.gdrive_token.clone())
+        } else {
+            None
+        };
+        let _ = self.runner.cmd_tx.send(RunnerCommand::ListRemoteDirs {
+            endpoint,
+            rel_dir: rel_dir.to_string(),
+            nc_password,
+            gdrive_token,
+        });
+    }
+
+    fn add_or_update_pair_from_wizard(&mut self) {
         let target = self.build_wizard_target();
         if self.target_kind == 0 && !self.nc_password.is_empty() {
             if let Err(err) =
@@ -164,25 +276,38 @@ impl SyncBearGui {
             }
         }
 
-        let idx = self.cfg.pairs.len() + 1;
-        let slug: String = self
-            .pair_name
-            .to_ascii_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        self.cfg.pairs.push(SyncPair {
-            id: format!("{slug}-{idx}"),
-            name: self.pair_name.trim().to_string(),
-            enabled: true,
-            direction: self.wizard_direction(),
-            source: Endpoint::Local {
-                path: expand_tilde(&PathBuf::from(self.local_dir.trim())),
-            },
-            target,
-            db_path_override: None,
-            ignore_patterns: vec!["*.tmp".into(), "*.part".into(), ".DS_Store".into()],
-        });
+        let direction = self.wizard_direction();
+        let source = Endpoint::Local {
+            path: expand_tilde(&PathBuf::from(self.local_dir.trim())),
+        };
+        let name = self.pair_name.trim().to_string();
+
+        if let Some(edit_idx) = self.editing_pair_idx {
+            if let Some(existing) = self.cfg.pairs.get_mut(edit_idx) {
+                existing.name = name;
+                existing.direction = direction;
+                existing.source = source;
+                existing.target = target;
+            }
+            self.editing_pair_idx = None;
+        } else {
+            let idx = self.cfg.pairs.len() + 1;
+            let slug: String = name
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            self.cfg.pairs.push(SyncPair {
+                id: format!("{slug}-{idx}"),
+                name,
+                enabled: true,
+                direction,
+                source,
+                target,
+                db_path_override: None,
+                ignore_patterns: vec!["*.tmp".into(), "*.part".into(), ".DS_Store".into()],
+            });
+        }
         self.nc_password.clear();
         self.gdrive_token.clear();
         self.save_config();
@@ -315,7 +440,7 @@ impl SyncBearGui {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("+ Add Sync Pair").clicked() {
-                    self.show_wizard = true;
+                    self.open_new_pair_wizard();
                 }
             });
         });
@@ -324,6 +449,7 @@ impl SyncBearGui {
 
         let mut pair_to_sync: Option<String> = None;
         let mut pair_to_toggle: Option<usize> = None;
+        let mut pair_to_edit: Option<usize> = None;
         let mut pair_to_delete: Option<usize> = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -415,6 +541,14 @@ impl SyncBearGui {
                         if ui.button(if p.enabled { "Pause" } else { "Enable" }).clicked() {
                             pair_to_toggle = Some(idx);
                         }
+                        if ui.button("Edit").clicked() {
+                            pair_to_edit = Some(idx);
+                        }
+                        if let Endpoint::Local { path } = &p.source {
+                            if ui.button("Open Folder").clicked() {
+                                open_folder_in_file_manager(&expand_tilde(path));
+                            }
+                        }
                         if ui.button("Delete").clicked() {
                             pair_to_delete = Some(idx);
                         }
@@ -433,13 +567,16 @@ impl SyncBearGui {
             }
             self.save_config();
         }
+        if let Some(idx) = pair_to_edit {
+            self.open_edit_pair_wizard(idx);
+        }
         if let Some(idx) = pair_to_delete {
             self.cfg.pairs.remove(idx);
             self.save_config();
         }
     }
 
-    fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
+    fn draw_settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Engine & System Settings");
         ui.add_space(6.0);
 
@@ -457,7 +594,19 @@ impl SyncBearGui {
                 .spacing([14.0, 8.0])
                 .show(ui, |ui| {
                     ui.label("SQLite DB path:");
-                    ui.add(egui::TextEdit::singleline(&mut self.db_input).desired_width(360.0));
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.db_input).desired_width(300.0),
+                        );
+                        if ui.button("Browse…").clicked() {
+                            pick_db_file_async(
+                                DialogTarget::SettingsDbPath,
+                                Some(expand_tilde(&PathBuf::from(self.db_input.trim()))),
+                                self.dialog_tx.clone(),
+                                ctx.clone(),
+                            );
+                        }
+                    });
                     ui.end_row();
 
                     ui.label("Buffer pool (MB):");
@@ -588,11 +737,16 @@ impl SyncBearGui {
             return;
         }
         let mut open = self.show_wizard;
-        egui::Window::new("Add Sync Pair")
+        let title = if self.editing_pair_idx.is_some() {
+            "Edit Sync Pair"
+        } else {
+            "Add Sync Pair"
+        };
+        egui::Window::new(title)
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(520.0)
+            .default_width(560.0)
             .show(ctx, |ui| {
                 egui::Grid::new("wizard_grid")
                     .num_columns(2)
@@ -600,14 +754,25 @@ impl SyncBearGui {
                     .show(ui, |ui| {
                         ui.label("Pair name:");
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.pair_name).desired_width(300.0),
+                            egui::TextEdit::singleline(&mut self.pair_name).desired_width(320.0),
                         );
                         ui.end_row();
 
                         ui.label("Local folder:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.local_dir).desired_width(300.0),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.local_dir)
+                                    .desired_width(240.0),
+                            );
+                            if ui.button("Browse…").clicked() {
+                                pick_folder_async(
+                                    DialogTarget::WizardLocalDir,
+                                    Some(expand_tilde(&PathBuf::from(self.local_dir.trim()))),
+                                    self.dialog_tx.clone(),
+                                    ctx.clone(),
+                                );
+                            }
+                        });
                         ui.end_row();
 
                         ui.label("Direction:");
@@ -680,10 +845,29 @@ impl SyncBearGui {
                         }
 
                         ui.label("Remote / NAS path:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.remote_or_mount)
-                                .desired_width(300.0),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.remote_or_mount)
+                                    .desired_width(240.0),
+                            );
+                            if self.target_kind == 3 || self.target_kind == 4 {
+                                if ui.button("Browse…").clicked() {
+                                    pick_folder_async(
+                                        DialogTarget::WizardRemoteOrMountDir,
+                                        Some(expand_tilde(&PathBuf::from(
+                                            self.remote_or_mount.trim(),
+                                        ))),
+                                        self.dialog_tx.clone(),
+                                        ctx.clone(),
+                                    );
+                                }
+                            } else if self.target_kind == 0 || self.target_kind == 2 {
+                                if ui.button("Browse Remote…").clicked() {
+                                    self.show_remote_browser = true;
+                                    self.request_remote_dir_list("");
+                                }
+                            }
+                        });
                         ui.end_row();
                     });
 
@@ -719,8 +903,13 @@ impl SyncBearGui {
                         });
                     }
 
-                    if ui.button("Create & Save Pair").clicked() {
-                        self.add_pair_from_wizard();
+                    let save_label = if self.editing_pair_idx.is_some() {
+                        "Save Changes"
+                    } else {
+                        "Create & Save Pair"
+                    };
+                    if ui.button(save_label).clicked() {
+                        self.add_or_update_pair_from_wizard();
                         self.show_wizard = false;
                     }
                 });
@@ -739,6 +928,89 @@ impl SyncBearGui {
             });
         self.show_wizard = open;
     }
+
+    fn draw_remote_browser_window(&mut self, ctx: &egui::Context, snapshot: &RunnerSnapshot) {
+        if !self.show_remote_browser {
+            return;
+        }
+        let mut open = self.show_remote_browser;
+        let mut navigate_to: Option<String> = None;
+        let mut choose_path: Option<String> = None;
+
+        egui::Window::new("Browse Remote Folders")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                let cur = &snapshot.remote_browse.current_path;
+                let display_path = if cur.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{cur}")
+                };
+
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!cur.is_empty(), egui::Button::new(".. Up")).clicked() {
+                        let parent = cur.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                        navigate_to = Some(parent.to_string());
+                    }
+                    ui.label(egui::RichText::new(&display_path).monospace().strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Refresh").clicked() {
+                            navigate_to = Some(cur.clone());
+                        }
+                    });
+                });
+
+                ui.separator();
+
+                if snapshot.remote_browse.loading {
+                    ui.label("Loading remote folders...");
+                } else if let Some(err) = &snapshot.remote_browse.error {
+                    ui.colored_label(self.applied_theme.danger, err);
+                } else if snapshot.remote_browse.dirs.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No subfolders here.")
+                            .color(self.applied_theme.muted_text),
+                    );
+                } else {
+                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        for dir in &snapshot.remote_browse.dirs {
+                            if ui.button(format!("[DIR]  {dir}")).clicked() {
+                                let next = if cur.is_empty() {
+                                    dir.clone()
+                                } else {
+                                    format!("{cur}/{dir}")
+                                };
+                                navigate_to = Some(next);
+                            }
+                        }
+                    });
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Select Current Folder").clicked() {
+                        choose_path = Some(display_path);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        choose_path = None;
+                        self.show_remote_browser = false;
+                    }
+                });
+            });
+
+        if let Some(next) = navigate_to {
+            self.request_remote_dir_list(&next);
+        }
+        if let Some(selected) = choose_path {
+            self.remote_or_mount = selected;
+            self.show_remote_browser = false;
+        } else if !open {
+            self.show_remote_browser = false;
+        }
+    }
 }
 
 impl eframe::App for SyncBearGui {
@@ -749,6 +1021,20 @@ impl eframe::App for SyncBearGui {
         if self.cfg.theme_mode != self.last_theme_mode {
             self.applied_theme = apply_theme(&ctx, self.cfg.theme_mode, &self.sys_theme);
             self.last_theme_mode = self.cfg.theme_mode;
+        }
+
+        while let Ok(res) = self.dialog_rx.try_recv() {
+            match res.target {
+                DialogTarget::WizardLocalDir => {
+                    self.local_dir = res.path.to_string_lossy().to_string();
+                }
+                DialogTarget::WizardRemoteOrMountDir => {
+                    self.remote_or_mount = res.path.to_string_lossy().to_string();
+                }
+                DialogTarget::SettingsDbPath => {
+                    self.db_input = res.path.to_string_lossy().to_string();
+                }
+            }
         }
 
         while let Ok(ev) = self.tray_rx.try_recv() {
@@ -845,11 +1131,12 @@ impl eframe::App for SyncBearGui {
             )
             .show(ui, |ui| match self.active_tab {
                 ActiveTab::Pairs => self.draw_pairs_tab(ui, &snapshot),
-                ActiveTab::Settings => self.draw_settings_tab(ui),
+                ActiveTab::Settings => self.draw_settings_tab(ui, &ctx),
                 ActiveTab::Activity => self.draw_activity_tab(ui, &snapshot),
             });
 
         self.draw_wizard_window(&ctx, &snapshot);
+        self.draw_remote_browser_window(&ctx, &snapshot);
     }
 }
 

@@ -380,6 +380,48 @@ impl StorageDriver for GoogleDriveDriver {
         Ok(format!("Connected to Google Drive ({user_desc})"))
     }
 
+    async fn list_subdirs(&self, rel_dir: &str) -> Result<Vec<String>, String> {
+        let base_id = if let Some(id) = &self.folder_id {
+            id.clone()
+        } else if self.remote_path.is_empty() {
+            "root".to_string()
+        } else {
+            match self.ensure_folder_chain("root", &self.remote_path, false).await? {
+                Some(id) => id,
+                None => return Ok(Vec::new()),
+            }
+        };
+        let clean_dir = normalize_path(rel_dir);
+        let target_id = if clean_dir.is_empty() {
+            base_id
+        } else {
+            match self.ensure_folder_chain(&base_id, &clean_dir, false).await? {
+                Some(id) => id,
+                None => return Ok(Vec::new()),
+            }
+        };
+
+        let mut dirs = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let page = self
+                .list_folder_page(&target_id, page_token.as_deref())
+                .await?;
+            for item in page.files {
+                if item.mime_type.as_deref() == Some(FOLDER_MIME) {
+                    dirs.push(item.name);
+                }
+            }
+            match page.next_page_token {
+                Some(tok) if !tok.is_empty() => page_token = Some(tok),
+                _ => break,
+            }
+        }
+        dirs.sort();
+        dirs.dedup();
+        Ok(dirs)
+    }
+
     async fn list_files(&self, ignores: &[String]) -> Result<Vec<FileEntry>, String> {
         let root_id = if let Some(id) = &self.folder_id {
             id.clone()

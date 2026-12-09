@@ -7,8 +7,8 @@ use syncbear_core::providers::nextcloud::NextcloudClient;
 use syncbear_core::providers::StorageDriver;
 use syncbear_core::timeparse::format_utc_compact;
 use syncbear_core::{
-    run_sync_pair_async, test_endpoint_connection, AppConfig, BufferPool, Endpoint, SyncPair,
-    SyncReport,
+    list_endpoint_subdirs, run_sync_pair_async, test_endpoint_connection, AppConfig, BufferPool,
+    Endpoint, SyncPair, SyncReport,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -45,6 +45,14 @@ pub struct ActivityEntry {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct RemoteBrowseState {
+    pub loading: bool,
+    pub current_path: String,
+    pub dirs: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct RunnerSnapshot {
     pub global_paused: bool,
     pub syncing_all: bool,
@@ -53,6 +61,7 @@ pub struct RunnerSnapshot {
     pub last_global_msg: String,
     pub test_connection_result: Option<Result<String, String>>,
     pub testing_connection: bool,
+    pub remote_browse: RemoteBrowseState,
 }
 
 #[derive(Debug)]
@@ -63,6 +72,12 @@ pub enum RunnerCommand {
     ClearActivity,
     TestEndpoint {
         endpoint: Endpoint,
+        nc_password: Option<String>,
+        gdrive_token: Option<String>,
+    },
+    ListRemoteDirs {
+        endpoint: Endpoint,
+        rel_dir: String,
         nc_password: Option<String>,
         gdrive_token: Option<String>,
     },
@@ -157,6 +172,42 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                     });
                                     ctx.request_repaint();
                                 }
+                                Some(RunnerCommand::ListRemoteDirs {
+                                    endpoint,
+                                    rel_dir,
+                                    nc_password,
+                                    gdrive_token,
+                                }) => {
+                                    let clean_path = rel_dir.trim_matches('/').to_string();
+                                    status_tx.send_modify(|s| {
+                                        s.remote_browse.loading = true;
+                                        s.remote_browse.current_path = clean_path.clone();
+                                        s.remote_browse.error = None;
+                                    });
+                                    ctx.request_repaint();
+
+                                    let res = list_remote_with_override(
+                                        &endpoint,
+                                        &clean_path,
+                                        nc_password,
+                                        gdrive_token,
+                                    )
+                                    .await;
+                                    status_tx.send_modify(|s| {
+                                        s.remote_browse.loading = false;
+                                        match res {
+                                            Ok(dirs) => {
+                                                s.remote_browse.dirs = dirs;
+                                                s.remote_browse.error = None;
+                                            }
+                                            Err(err) => {
+                                                s.remote_browse.dirs.clear();
+                                                s.remote_browse.error = Some(err);
+                                            }
+                                        }
+                                    });
+                                    ctx.request_repaint();
+                                }
                                 Some(RunnerCommand::Shutdown) | None => {
                                     break;
                                 }
@@ -210,6 +261,44 @@ async fn test_endpoint_with_override(
         return drv.test_connection().await;
     }
     test_endpoint_connection(endpoint).await
+}
+
+async fn list_remote_with_override(
+    endpoint: &Endpoint,
+    rel_dir: &str,
+    nc_password: Option<String>,
+    gdrive_token: Option<String>,
+) -> Result<Vec<String>, String> {
+    if let (
+        Endpoint::Nextcloud {
+            base_url,
+            remote_path,
+            username,
+        },
+        Some(pw),
+    ) = (endpoint, nc_password.filter(|p| !p.is_empty()))
+    {
+        let client = NextcloudClient::with_password(base_url, remote_path, username, pw)?;
+        return client.list_subdirs(rel_dir).await;
+    }
+    if let (
+        Endpoint::GoogleDrive {
+            folder_id,
+            remote_path,
+            account_label,
+        },
+        Some(tok),
+    ) = (endpoint, gdrive_token.filter(|t| !t.is_empty()))
+    {
+        let drv = GoogleDriveDriver::with_token(
+            folder_id.clone(),
+            remote_path.clone(),
+            account_label.clone(),
+            Some(tok),
+        )?;
+        return drv.list_subdirs(rel_dir).await;
+    }
+    list_endpoint_subdirs(endpoint, rel_dir).await
 }
 
 async fn run_all_pairs(
