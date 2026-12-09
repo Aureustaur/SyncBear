@@ -7,16 +7,25 @@ pub enum TrayEvent {
     Quit,
 }
 
+/// What the app is doing, shown by the tray icon and the in-app badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayStatus {
+    Idle,
+    Syncing,
+    Error,
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::TrayEvent;
-    use crate::assets::load_tray_icon;
+    use super::{TrayEvent, TrayStatus};
+    use crate::assets::{load_error_tray_icon, load_sync_tray_icon, load_tray_icon};
     use eframe::egui;
     use ksni::blocking::{Handle, TrayMethods};
     use std::sync::mpsc::Sender;
 
     pub struct SyncBearTray {
         pub paused: bool,
+        pub status: TrayStatus,
         pub tx: Sender<TrayEvent>,
         pub ctx: egui::Context,
     }
@@ -37,7 +46,11 @@ mod platform {
             if self.paused {
                 "SyncBear (Paused)".into()
             } else {
-                "SyncBear".into()
+                match self.status {
+                    TrayStatus::Idle => "SyncBear".into(),
+                    TrayStatus::Syncing => "SyncBear (Syncing)".into(),
+                    TrayStatus::Error => "SyncBear (Error)".into(),
+                }
             }
         }
 
@@ -46,7 +59,11 @@ mod platform {
         }
 
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-            load_tray_icon()
+            match self.status {
+                TrayStatus::Idle => load_tray_icon(),
+                TrayStatus::Syncing => load_sync_tray_icon(),
+                TrayStatus::Error => load_error_tray_icon(),
+            }
         }
 
         fn activate(&mut self, _x: i32, _y: i32) {
@@ -99,11 +116,17 @@ mod platform {
         pub fn set_paused(&self, paused: bool) {
             self.handle.update(|tray| tray.paused = paused);
         }
+
+        /// Swap the tray icon and title to match what the app is doing.
+        pub fn set_status(&self, status: TrayStatus) {
+            self.handle.update(|tray| tray.status = status);
+        }
     }
 
     pub fn spawn_tray(tx: Sender<TrayEvent>, ctx: egui::Context) -> Option<TrayController> {
         let tray = SyncBearTray {
             paused: false,
+            status: TrayStatus::Idle,
             tx,
             ctx,
         };
@@ -121,7 +144,7 @@ mod platform {
 
 #[cfg(not(target_os = "linux"))]
 mod platform {
-    use super::TrayEvent;
+    use super::{TrayEvent, TrayStatus};
     use eframe::egui;
     use std::sync::mpsc::Sender;
 
@@ -129,6 +152,7 @@ mod platform {
 
     impl TrayController {
         pub fn set_paused(&self, _paused: bool) {}
+        pub fn set_status(&self, _status: TrayStatus) {}
     }
 
     pub fn spawn_tray(_tx: Sender<TrayEvent>, _ctx: egui::Context) -> Option<TrayController> {
@@ -137,3 +161,23 @@ mod platform {
 }
 
 pub use platform::{spawn_tray, TrayController};
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #[test]
+    fn state_icons_decode_to_64px_argb() {
+        let sets = [
+            ("idle", crate::assets::load_tray_icon()),
+            ("sync", crate::assets::load_sync_tray_icon()),
+            ("error", crate::assets::load_error_tray_icon()),
+        ];
+        for (name, icons) in sets {
+            assert_eq!(icons.len(), 1, "{name} icon missing");
+            let icon = &icons[0];
+            assert_eq!((icon.width, icon.height), (64, 64), "{name} size");
+            assert_eq!(icon.data.len(), 64 * 64 * 4, "{name} buffer");
+            // ARGB32 big-endian: alpha is the first byte of each pixel.
+            assert!(icon.data.chunks_exact(4).any(|px| px[0] == 255), "{name} alpha");
+        }
+    }
+}

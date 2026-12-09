@@ -27,7 +27,7 @@ use syncbear_core::{
     DeletePolicy, Endpoint, SyncDirection, SyncPair, ThemeMode,
 };
 use theme::{apply_theme, probe_system_theme, AppliedTheme, SystemThemeSnapshot};
-use tray::{spawn_tray, TrayController, TrayEvent};
+use tray::{spawn_tray, TrayController, TrayEvent, TrayStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -89,6 +89,9 @@ struct SyncBearGui {
     runner: RunnerHandle,
     tray_rx: Receiver<TrayEvent>,
     tray_handle: Option<TrayController>,
+    tray_status: TrayStatus,
+    sync_badge: Option<egui::TextureHandle>,
+    error_badge: Option<egui::TextureHandle>,
     instance_rx: Option<Receiver<InstanceEvent>>,
     _instance_guard: Option<InstanceGuard>,
     dialog_tx: mpsc::Sender<DialogResult>,
@@ -123,6 +126,14 @@ impl SyncBearGui {
         let logo_texture = assets::load_logo_color_image().map(|img| {
             cc.egui_ctx
                 .load_texture("syncbear-logo", img, egui::TextureOptions::LINEAR)
+        });
+        let sync_badge = assets::load_sync_color_image().map(|img| {
+            cc.egui_ctx
+                .load_texture("syncbear-state-sync", img, egui::TextureOptions::LINEAR)
+        });
+        let error_badge = assets::load_error_color_image().map(|img| {
+            cc.egui_ctx
+                .load_texture("syncbear-state-error", img, egui::TextureOptions::LINEAR)
         });
 
         Self {
@@ -172,6 +183,9 @@ impl SyncBearGui {
             runner,
             tray_rx,
             tray_handle,
+            tray_status: TrayStatus::Idle,
+            sync_badge,
+            error_badge,
             instance_rx,
             _instance_guard: instance_guard,
             dialog_tx,
@@ -589,6 +603,17 @@ impl SyncBearGui {
                 ui.image((tex.id(), size));
             } else {
                 ui.heading("SyncBear");
+            }
+
+            let badge = match self.tray_status {
+                TrayStatus::Syncing => self.sync_badge.as_ref().map(|tex| (tex, "Syncing")),
+                TrayStatus::Error => self.error_badge.as_ref().map(|tex| (tex, "Sync error")),
+                TrayStatus::Idle => None,
+            };
+            if let Some((tex, tip)) = badge {
+                ui.add_space(6.0);
+                ui.image((tex.id(), egui::vec2(24.0, 24.0)))
+                    .on_hover_text(tip);
             }
 
             ui.add_space(12.0);
@@ -2138,6 +2163,14 @@ impl eframe::App for SyncBearGui {
             }
         }
 
+        let status = tray_status_for(&snapshot);
+        if status != self.tray_status {
+            self.tray_status = status;
+            if let Some(handle) = &self.tray_handle {
+                handle.set_status(status);
+            }
+        }
+
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.cfg.minimize_to_tray && !self.quit_requested && self.tray_handle.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -2389,6 +2422,61 @@ fn endpoint_label(ep: &Endpoint) -> String {
         } => format!("WebDAV({url}{remote_path})"),
         Endpoint::GoogleDrive { remote_path, .. } => format!("GDrive({remote_path})"),
         Endpoint::Dropbox { root_path, .. } => format!("Dropbox({root_path})"),
+    }
+}
+
+/// What the tray icon and header badge should show: an error wins, then syncing.
+fn tray_status_for(snapshot: &RunnerSnapshot) -> TrayStatus {
+    if snapshot
+        .pair_statuses
+        .values()
+        .any(|s| s.state == PairRunState::Error)
+    {
+        TrayStatus::Error
+    } else if snapshot.syncing_all
+        || snapshot
+            .pair_statuses
+            .values()
+            .any(|s| s.state == PairRunState::Syncing)
+    {
+        TrayStatus::Syncing
+    } else {
+        TrayStatus::Idle
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    use crate::runner::PairRuntimeStatus;
+
+    fn status(state: PairRunState) -> PairRuntimeStatus {
+        PairRuntimeStatus {
+            state,
+            last_message: String::new(),
+        }
+    }
+
+    #[test]
+    fn tray_status_prefers_error_over_syncing() {
+        let mut snap = RunnerSnapshot::default();
+        assert!(matches!(tray_status_for(&snap), TrayStatus::Idle));
+
+        snap.syncing_all = true;
+        assert!(matches!(tray_status_for(&snap), TrayStatus::Syncing));
+
+        snap.pair_statuses
+            .insert("a".into(), status(PairRunState::Syncing));
+        assert!(matches!(tray_status_for(&snap), TrayStatus::Syncing));
+
+        snap.pair_statuses
+            .insert("b".into(), status(PairRunState::Error));
+        assert!(matches!(tray_status_for(&snap), TrayStatus::Error));
+
+        snap.syncing_all = false;
+        snap.pair_statuses
+            .insert("b".into(), status(PairRunState::Synced));
+        assert!(matches!(tray_status_for(&snap), TrayStatus::Syncing));
     }
 }
 
