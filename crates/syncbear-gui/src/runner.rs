@@ -8,9 +8,9 @@ use syncbear_core::providers::nextcloud::{login_flow_v2_interactive, NextcloudCl
 use syncbear_core::providers::StorageDriver;
 use syncbear_core::timeparse::format_utc_compact;
 use syncbear_core::{
-    list_endpoint_dir_children, list_endpoint_subdirs, run_sync_pair_async_with_options,
-    start_pair_watcher, test_endpoint_connection, AppConfig, BufferPool, DirChild, Endpoint,
-    SyncPair, SyncProgress, SyncReport,
+    cleanup_deselected_local_only, list_endpoint_dir_children, list_endpoint_subdirs,
+    run_sync_pair_async_with_options, start_pair_watcher, test_endpoint_connection, AppConfig,
+    BufferPool, DeletePolicy, DirChild, Endpoint, SyncPair, SyncProgress, SyncReport,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -105,6 +105,11 @@ pub enum RunnerCommand {
         gdrive_token: Option<String>,
     },
     ClearSelectiveCache,
+    ApplySelectiveLocalCleanup {
+        pair_id: String,
+        old_excluded: Vec<String>,
+        new_excluded: Vec<String>,
+    },
     NextcloudLoginV2 {
         base_url: String,
     },
@@ -267,6 +272,82 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                         s.selective_tree.error = None;
                                     });
                                     ctx.request_repaint();
+                                }
+                                Some(RunnerCommand::ApplySelectiveLocalCleanup {
+                                    pair_id,
+                                    old_excluded,
+                                    new_excluded,
+                                }) => {
+                                    let (db_path, move_to_trash, pair_opt) = {
+                                        let cfg = cfg_clone.read().expect("cfg lock");
+                                        let p = cfg
+                                            .pairs
+                                            .iter()
+                                            .find(|p| p.id == pair_id)
+                                            .cloned();
+                                        (
+                                            cfg.db_path.clone(),
+                                            cfg.delete_guard.policy != DeletePolicy::PermanentDelete,
+                                            p,
+                                        )
+                                    };
+                                    if let Some(pair) = pair_opt {
+                                        let res = cleanup_deselected_local_only(
+                                            &db_path,
+                                            &pair,
+                                            &old_excluded,
+                                            &new_excluded,
+                                            move_to_trash,
+                                        )
+                                        .await;
+                                        status_tx.send_modify(|s| {
+                                            s.selective_tree.loading_dirs.clear();
+                                            s.selective_tree.cache.clear();
+                                            match res {
+                                                Ok(rep) => {
+                                                    let mut msg = format!(
+                                                        "Selective sync: removed {} local file(s) and {} empty folder(s) (server untouched)",
+                                                        rep.removed_local_files,
+                                                        rep.removed_local_dirs
+                                                    );
+                                                    if rep.kept_local_only > 0 {
+                                                        msg.push_str(&format!(
+                                                            ", kept {} local-only file(s)",
+                                                            rep.kept_local_only
+                                                        ));
+                                                    }
+                                                    s.last_global_msg = msg.clone();
+                                                    push_activity(
+                                                        &mut s.activity_log,
+                                                        &pair.name,
+                                                        PairRunState::Synced,
+                                                        msg,
+                                                    );
+                                                    for w in rep.warnings {
+                                                        push_activity(
+                                                            &mut s.activity_log,
+                                                            &pair.name,
+                                                            PairRunState::Paused,
+                                                            w,
+                                                        );
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    let msg = format!(
+                                                        "Selective local cleanup error: {err}"
+                                                    );
+                                                    s.last_global_msg = msg.clone();
+                                                    push_activity(
+                                                        &mut s.activity_log,
+                                                        &pair.name,
+                                                        PairRunState::Error,
+                                                        msg,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                        ctx.request_repaint();
+                                    }
                                 }
                                 Some(RunnerCommand::ListSelectiveChildren {
                                     source_endpoint,
@@ -614,12 +695,6 @@ async fn execute_pair_with_status(
     .await;
     let _ = prog_task.await;
 
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let stamp = format_utc_compact(now_secs);
-
     status_tx.send_modify(|s| {
         s.active_progress.remove(&pair.id);
         let runtime = match outcome {
@@ -629,18 +704,37 @@ async fn execute_pair_with_status(
                 last_message: err,
             },
         };
-        s.activity_log.push_front(ActivityEntry {
-            timestamp: stamp,
-            pair_name: pair.name.clone(),
-            level: runtime.state,
-            message: runtime.last_message.clone(),
-        });
-        while s.activity_log.len() > 100 {
-            s.activity_log.pop_back();
-        }
+        push_activity(
+            &mut s.activity_log,
+            &pair.name,
+            runtime.state,
+            runtime.last_message.clone(),
+        );
         s.pair_statuses.insert(pair.id.clone(), runtime);
     });
     ctx.request_repaint();
+}
+
+fn push_activity(
+    activity_log: &mut VecDeque<ActivityEntry>,
+    pair_name: &str,
+    level: PairRunState,
+    message: String,
+) {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stamp = format_utc_compact(now_secs);
+    activity_log.push_front(ActivityEntry {
+        timestamp: stamp,
+        pair_name: pair_name.to_string(),
+        level,
+        message,
+    });
+    while activity_log.len() > 100 {
+        activity_log.pop_back();
+    }
 }
 
 fn status_from_report(r: &SyncReport) -> PairRuntimeStatus {

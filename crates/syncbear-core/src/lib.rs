@@ -6,10 +6,10 @@ pub mod trash;
 pub mod watcher;
 
 pub use engine::{
-    preview_sync_pair, preview_sync_pair_async, preview_sync_pair_async_with_guard,
-    preview_sync_pair_with_guard, run_sync_pair, run_sync_pair_async,
-    run_sync_pair_async_with_options, run_sync_pair_async_with_progress, run_sync_pair_with_guard,
-    SyncPlanPreview, SyncProgress,
+    cleanup_deselected_local_only, preview_sync_pair, preview_sync_pair_async,
+    preview_sync_pair_async_with_guard, preview_sync_pair_with_guard, run_sync_pair,
+    run_sync_pair_async, run_sync_pair_async_with_options, run_sync_pair_async_with_progress,
+    run_sync_pair_with_guard, SelectiveCleanupReport, SyncPlanPreview, SyncProgress,
 };
 pub use providers::{
     build_driver, list_endpoint_dir_children, list_endpoint_subdirs, test_endpoint_connection,

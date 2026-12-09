@@ -1,11 +1,11 @@
 use crate::providers::{build_driver, FileEntry, StorageDriver};
 use crate::{
     conflict_path_for, delete_file_state, is_path_excluded, load_pair_file_states,
-    now_epoch_secs, open_state_db, upsert_synced_state, BaselineState, BufferPool,
-    DeleteGuardConfig, DeletePolicy, RamBudget, SyncDirection, SyncPair, SyncReport,
+    normalize_rel_path, now_epoch_secs, open_state_db, upsert_synced_state, BaselineState,
+    BufferPool, DeleteGuardConfig, DeletePolicy, RamBudget, SyncDirection, SyncPair, SyncReport,
 };
-use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -428,6 +428,238 @@ pub async fn run_sync_pair_async_with_options(
         conflicts = report.conflicts,
         skipped = report.skipped,
         "Unified sync run complete"
+    );
+
+    Ok(report)
+}
+
+/// Summary of local-only cleanup performed when selective sync paths are deselected.
+#[derive(Debug, Default, Clone)]
+pub struct SelectiveCleanupReport {
+    pub removed_local_files: usize,
+    pub removed_local_dirs: usize,
+    pub kept_local_only: usize,
+    pub pruned_baselines: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Remove local copies (files only confirmed on the server) under newly deselected selective sync paths.
+///
+/// Server copies are never touched, and unsynced local-only files are preserved with a warning.
+pub async fn cleanup_deselected_local_only(
+    db_path: &Path,
+    pair: &SyncPair,
+    old_excluded: &[String],
+    new_excluded: &[String],
+    move_to_trash: bool,
+) -> Result<SelectiveCleanupReport, String> {
+    let mut newly_excluded: Vec<String> = new_excluded
+        .iter()
+        .map(|s| normalize_rel_path(s))
+        .filter(|s| !s.is_empty() && !is_path_excluded(s, old_excluded))
+        .collect();
+    newly_excluded.sort();
+    newly_excluded.dedup();
+
+    if newly_excluded.is_empty() {
+        return Ok(SelectiveCleanupReport::default());
+    }
+
+    for norm in &newly_excluded {
+        let unsafe_comp = Path::new(norm).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        });
+        if unsafe_comp || norm.split('/').any(|seg| seg == "..") {
+            return Err(format!(
+                "Unsafe relative path in selective sync exclusions: {norm}"
+            ));
+        }
+    }
+
+    if !pair.source.is_ready() {
+        return Err(format!(
+            "Source endpoint not ready for pair [{}]; skipped local selective cleanup",
+            pair.name
+        ));
+    }
+
+    let src_driver = build_driver(&pair.source)?;
+    let Some(local_root) = src_driver.local_root().map(Path::to_path_buf) else {
+        return Ok(SelectiveCleanupReport::default());
+    };
+
+    // Prune excluded baselines from SQLite before removing local files so a subsequent sync
+    // cannot misinterpret local removal as a user-initiated server deletion.
+    let db_path_c = db_path.to_path_buf();
+    let pair_id_c = pair.id.clone();
+    let new_excluded_c = new_excluded.to_vec();
+    let (baselines, pruned_baselines) =
+        tokio::task::spawn_blocking(move || -> Result<(HashMap<String, BaselineState>, usize), String> {
+            let conn = open_state_db(&db_path_c).map_err(|e| e.to_string())?;
+            let baselines = load_pair_file_states(&conn, &pair_id_c).map_err(|e| e.to_string())?;
+            let to_prune: Vec<String> = baselines
+                .keys()
+                .filter(|rel| is_path_excluded(rel, &new_excluded_c))
+                .cloned()
+                .collect();
+            let mut pruned = 0usize;
+            for rel in &to_prune {
+                delete_file_state(&conn, &pair_id_c, rel).map_err(|e| e.to_string())?;
+                pruned += 1;
+            }
+            Ok((baselines, pruned))
+        })
+        .await
+        .map_err(|e| format!("DB task panicked during selective cleanup: {e}"))??;
+
+    let local_root_c = local_root.clone();
+    let newly_excluded_c = newly_excluded.clone();
+    let old_excluded_c = old_excluded.to_vec();
+    let (candidate_files, mut candidate_dirs) = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<(String, PathBuf)>, Vec<(usize, PathBuf)>), String> {
+            let mut files: Vec<(String, PathBuf)> = Vec::new();
+            let mut dirs: Vec<(usize, PathBuf)> = Vec::new();
+
+            for norm in newly_excluded_c {
+                let abs_root = local_root_c.join(&norm);
+                let meta = match std::fs::symlink_metadata(&abs_root) {
+                    Ok(m) => m,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(format!("stat {}: {err}", abs_root.display()));
+                    }
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if !meta.is_dir() {
+                    if !is_path_excluded(&norm, &old_excluded_c) {
+                        files.push((norm, abs_root));
+                    }
+                    continue;
+                }
+
+                let root_depth = norm.split('/').filter(|s| !s.is_empty()).count().max(1);
+                let mut stack: Vec<(String, PathBuf, usize)> = vec![(norm, abs_root, root_depth)];
+                while let Some((cur_rel, cur_abs, depth)) = stack.pop() {
+                    if cur_abs != local_root_c {
+                        dirs.push((depth, cur_abs.clone()));
+                    }
+                    let entries = match std::fs::read_dir(&cur_abs) {
+                        Ok(rd) => rd,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(format!("read_dir {}: {err}", cur_abs.display())),
+                    };
+                    for entry_res in entries {
+                        let entry = entry_res
+                            .map_err(|e| format!("read_dir entry {}: {e}", cur_abs.display()))?;
+                        let child_abs = entry.path();
+                        let c_meta = match std::fs::symlink_metadata(&child_abs) {
+                            Ok(m) => m,
+                            Err(_) => continue,
+                        };
+                        if c_meta.file_type().is_symlink() {
+                            continue;
+                        }
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        let child_rel = format!("{cur_rel}/{name}");
+                        if c_meta.is_dir() {
+                            stack.push((child_rel, child_abs, depth + 1));
+                        } else if !is_path_excluded(&child_rel, &old_excluded_c) {
+                            files.push((child_rel, child_abs));
+                        }
+                    }
+                }
+            }
+
+            Ok((files, dirs))
+        },
+    )
+    .await
+    .map_err(|e| format!("Selective traversal task panicked: {e}"))??;
+
+    let mut report = SelectiveCleanupReport {
+        pruned_baselines,
+        ..Default::default()
+    };
+
+    let dst_driver = build_driver(&pair.target).ok();
+    let mut remote_dir_files: HashMap<String, Option<HashSet<String>>> = HashMap::new();
+
+    for (rel_path, abs_path) in candidate_files {
+        let in_baseline = baselines.get(&rel_path).and_then(baseline_synced).is_some();
+        let on_remote = if in_baseline {
+            true
+        } else {
+            let (parent_rel, file_name) = match rel_path.rsplit_once('/') {
+                Some((p, f)) => (p, f),
+                None => ("", rel_path.as_str()),
+            };
+            if !remote_dir_files.contains_key(parent_rel) {
+                let fetched = if let Some(drv) = &dst_driver {
+                    drv.list_dir_children(parent_rel).await.ok().map(|children| {
+                        children
+                            .into_iter()
+                            .filter(|c| !c.is_dir)
+                            .map(|c| c.name)
+                            .collect::<HashSet<String>>()
+                    })
+                } else {
+                    None
+                };
+                remote_dir_files.insert(parent_rel.to_string(), fetched);
+            }
+            remote_dir_files
+                .get(parent_rel)
+                .and_then(|opt| opt.as_ref())
+                .is_some_and(|set| set.contains(file_name))
+        };
+
+        if on_remote {
+            if move_to_trash {
+                let abs_c = abs_path.clone();
+                tokio::task::spawn_blocking(move || crate::trash::move_to_trash(&abs_c))
+                    .await
+                    .map_err(|e| format!("trash task panicked: {e}"))??;
+            } else {
+                tokio::fs::remove_file(&abs_path)
+                    .await
+                    .map_err(|e| format!("remove {}: {e}", abs_path.display()))?;
+            }
+            report.removed_local_files += 1;
+        } else {
+            report.kept_local_only += 1;
+            report
+                .warnings
+                .push(format!("Kept local-only file (not on server): {rel_path}"));
+        }
+    }
+
+    candidate_dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidate_dirs.dedup_by(|a, b| a.1 == b.1);
+    let removed_local_dirs = tokio::task::spawn_blocking(move || -> usize {
+        let mut removed = 0usize;
+        for (_, dir) in candidate_dirs {
+            if std::fs::remove_dir(&dir).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    })
+    .await
+    .map_err(|e| format!("Selective dir cleanup task panicked: {e}"))?;
+    report.removed_local_dirs = removed_local_dirs;
+
+    info!(
+        pair = %pair.name,
+        removed_local_files = report.removed_local_files,
+        removed_local_dirs = report.removed_local_dirs,
+        kept_local_only = report.kept_local_only,
+        pruned_baselines = report.pruned_baselines,
+        "Completed local-only selective sync cleanup"
     );
 
     Ok(report)
@@ -1211,6 +1443,71 @@ mod tests {
         let r3 = run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
         assert_eq!(r3.downloaded, 1);
         assert!(src.join("skip/remote_only.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_cleanup_deselected_local_only_preserves_server_and_local_only() {
+        let root =
+            std::env::temp_dir().join(format!("syncbear-sel-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let db = root.join("state.db");
+        std::fs::create_dir_all(src.join("keep")).unwrap();
+        std::fs::create_dir_all(src.join("videos")).unwrap();
+        std::fs::create_dir_all(src.join("archive")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("keep/a.txt"), b"keep").unwrap();
+        std::fs::write(src.join("videos/clip.mp4"), b"video bytes").unwrap();
+        std::fs::write(src.join("archive/old.txt"), b"old bytes").unwrap();
+
+        let mut pair = SyncPair {
+            id: "sel-clean-1".into(),
+            name: "Selective Cleanup Pair".into(),
+            enabled: true,
+            direction: SyncDirection::Bidirectional,
+            source: Endpoint::Local { path: src.clone() },
+            target: Endpoint::Local { path: dst.clone() },
+            db_path_override: None,
+            ignore_patterns: vec![],
+            excluded_paths: vec![],
+        };
+
+        let r1 = run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
+        assert_eq!(r1.uploaded, 3);
+
+        // Add an unsynced local-only file inside "videos".
+        std::fs::write(src.join("videos/unsynced_draft.mp4"), b"draft").unwrap();
+
+        let new_excluded = vec!["videos".to_string(), "archive".to_string()];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let report = rt
+            .block_on(cleanup_deselected_local_only(
+                &db,
+                &pair,
+                &[],
+                &new_excluded,
+                false,
+            ))
+            .unwrap();
+
+        assert_eq!(report.removed_local_files, 2);
+        assert_eq!(report.kept_local_only, 1);
+        assert!(report.removed_local_dirs >= 1);
+        assert!(!src.join("videos/clip.mp4").exists());
+        assert!(!src.join("archive").exists());
+        assert!(src.join("videos/unsynced_draft.mp4").exists());
+        assert!(dst.join("videos/clip.mp4").exists());
+        assert!(dst.join("archive/old.txt").exists());
+
+        // Subsequent sync with those exclusions must NOT delete server copies.
+        pair.excluded_paths = new_excluded;
+        let r2 = run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
+        assert_eq!(r2.deleted_remote, 0);
+        assert!(dst.join("videos/clip.mp4").exists());
+        assert!(dst.join("archive/old.txt").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

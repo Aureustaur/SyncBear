@@ -19,9 +19,9 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use syncbear_core::{
-    credentials, expand_tilde, install_autostart_service, is_autostart_installed, open_state_db,
-    remove_autostart_service, AppConfig, DeletePolicy, Endpoint, SyncDirection, SyncPair,
-    ThemeMode,
+    credentials, expand_tilde, install_autostart_service, is_autostart_installed,
+    is_path_excluded, open_state_db, remove_autostart_service, AppConfig, DeletePolicy, Endpoint,
+    SyncDirection, SyncPair, ThemeMode,
 };
 use theme::{apply_theme, probe_system_theme, AppliedTheme, SystemThemeSnapshot};
 use tray::{spawn_tray, SyncBearTray, TrayEvent};
@@ -384,7 +384,20 @@ impl SyncBearGui {
         let excluded_paths = self.wizard_excluded_paths.clone();
 
         if let Some(edit_idx) = self.editing_pair_idx {
+            let mut cleanup_cmd = None;
             if let Some(existing) = self.cfg.pairs.get_mut(edit_idx) {
+                let old_excluded = existing.excluded_paths.clone();
+                let pair_id = existing.id.clone();
+                if excluded_paths
+                    .iter()
+                    .any(|p| !is_path_excluded(p, &old_excluded))
+                {
+                    cleanup_cmd = Some(RunnerCommand::ApplySelectiveLocalCleanup {
+                        pair_id,
+                        old_excluded,
+                        new_excluded: excluded_paths.clone(),
+                    });
+                }
                 existing.name = name;
                 existing.direction = direction;
                 existing.source = source;
@@ -392,6 +405,13 @@ impl SyncBearGui {
                 existing.excluded_paths = excluded_paths;
             }
             self.editing_pair_idx = None;
+            self.wizard_excluded_paths.clear();
+            self.nc_password.clear();
+            self.gdrive_token.clear();
+            self.save_config();
+            if let Some(cmd) = cleanup_cmd {
+                let _ = self.runner.cmd_tx.send(cmd);
+            }
         } else {
             let idx = self.cfg.pairs.len() + 1;
             let slug: String = name
@@ -410,11 +430,11 @@ impl SyncBearGui {
                 ignore_patterns: vec!["*.tmp".into(), "*.part".into(), ".DS_Store".into()],
                 excluded_paths,
             });
+            self.wizard_excluded_paths.clear();
+            self.nc_password.clear();
+            self.gdrive_token.clear();
+            self.save_config();
         }
-        self.wizard_excluded_paths.clear();
-        self.nc_password.clear();
-        self.gdrive_token.clear();
-        self.save_config();
     }
 
     fn save_settings_inputs(&mut self) {
@@ -1336,6 +1356,26 @@ impl SyncBearGui {
         }
         let mut open = self.show_selective_sync;
         let (source_ep, target_ep, _, _) = self.selective_endpoints_and_creds();
+        let is_existing_pair = matches!(self.selective_target, SelectiveTarget::ExistingPair(_))
+            || self.editing_pair_idx.is_some();
+        let prev_excluded: Vec<String> = match self.selective_target {
+            SelectiveTarget::ExistingPair(idx) => self
+                .cfg
+                .pairs
+                .get(idx)
+                .map(|p| p.excluded_paths.clone())
+                .unwrap_or_default(),
+            SelectiveTarget::Wizard => self
+                .editing_pair_idx
+                .and_then(|idx| self.cfg.pairs.get(idx))
+                .map(|p| p.excluded_paths.clone())
+                .unwrap_or_default(),
+        };
+        let newly_deselected_count = self
+            .selective_excluded_draft
+            .iter()
+            .filter(|p| !is_path_excluded(p, &prev_excluded))
+            .count();
         let mut dirs_to_fetch: Vec<String> = Vec::new();
         let mut apply_clicked = false;
         let mut cancel_clicked = false;
@@ -1356,13 +1396,42 @@ impl SyncBearGui {
                     .monospace()
                     .small(),
                 );
-                ui.label(
-                    egui::RichText::new(
-                        "Compares your local folder against the server. Unchecked folders/files are skipped during sync and will NOT be deleted from the server.",
-                    )
-                    .small()
-                    .color(self.applied_theme.muted_text),
-                );
+                if is_existing_pair {
+                    let banner = egui::Frame::new()
+                        .fill(self.applied_theme.card_bg)
+                        .stroke(egui::Stroke::new(1.0, self.applied_theme.warning))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::same(8));
+                    banner.show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "Note: Deselecting a file or folder will remove it from your local folder ONLY.",
+                            )
+                            .strong()
+                            .color(self.applied_theme.warning),
+                        );
+                        let trash_tail = if self.cfg.delete_guard.policy != DeletePolicy::PermanentDelete {
+                            " Removed local copies go to your Trash / Recycle Bin."
+                        } else {
+                            " Removed local copies are deleted permanently."
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "The copy on the server stays safe and will NOT be deleted. Unsynced local-only files are kept.{trash_tail}"
+                            ))
+                            .small()
+                            .color(self.applied_theme.muted_text),
+                        );
+                    });
+                } else {
+                    ui.label(
+                        egui::RichText::new(
+                            "Compares your local folder against the server. Unchecked folders/files will not be downloaded or synced.",
+                        )
+                        .small()
+                        .color(self.applied_theme.muted_text),
+                    );
+                }
                 ui.add_space(4.0);
 
                 ui.horizontal_wrapped(|ui| {
@@ -1440,6 +1509,15 @@ impl SyncBearGui {
                 });
 
                 ui.separator();
+                if is_existing_pair && newly_deselected_count > 0 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{newly_deselected_count} newly deselected item(s) will be removed from the local folder ONLY (server copies stay safe)."
+                        ))
+                        .small()
+                        .color(self.applied_theme.warning),
+                    );
+                }
                 ui.horizontal(|ui| {
                     let apply_btn = egui::Button::new("Apply").fill(self.applied_theme.accent);
                     if ui.add(apply_btn).clicked() {
@@ -1462,10 +1540,24 @@ impl SyncBearGui {
                     self.wizard_excluded_paths = updated;
                 }
                 SelectiveTarget::ExistingPair(idx) => {
+                    let mut cleanup_cmd = None;
                     if let Some(pair) = self.cfg.pairs.get_mut(idx) {
-                        pair.excluded_paths = updated;
+                        let old_excluded = pair.excluded_paths.clone();
+                        let has_new_exclusions =
+                            updated.iter().any(|p| !is_path_excluded(p, &old_excluded));
+                        pair.excluded_paths = updated.clone();
+                        if has_new_exclusions {
+                            cleanup_cmd = Some(RunnerCommand::ApplySelectiveLocalCleanup {
+                                pair_id: pair.id.clone(),
+                                old_excluded,
+                                new_excluded: updated,
+                            });
+                        }
                     }
                     self.save_config();
+                    if let Some(cmd) = cleanup_cmd {
+                        let _ = self.runner.cmd_tx.send(cmd);
+                    }
                 }
             }
             self.show_selective_sync = false;
