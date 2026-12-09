@@ -1,0 +1,759 @@
+use crate::credentials::get_nextcloud_password;
+use crate::timeparse::parse_rfc2822_to_epoch_ms;
+use crate::{matches_ignore, temp_path_for, BufferPool};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG};
+use reqwest::{Client, Method, StatusCode};
+use std::collections::{HashSet, VecDeque};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit};
+use url::Url;
+
+/// Encode path segments safely per RFC 3986 (leaving `/` intact when building segment-by-segment).
+const SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}')
+    .add(b'+')
+    .add(b'&')
+    .add(b'=');
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextcloudEntry {
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub size: i64,
+    pub mtime_ms: i64,
+    pub etag: Option<String>,
+}
+
+struct ChunkItem {
+    bytes: Bytes,
+    _permit: OwnedSemaphorePermit,
+}
+
+#[derive(Clone)]
+pub struct NextcloudClient {
+    http: Client,
+    base_url: String,
+    username: String,
+    password: String,
+    remote_root: String,
+    created_dirs: Arc<Mutex<HashSet<String>>>,
+}
+
+impl NextcloudClient {
+    pub fn from_endpoint(
+        base_url: &str,
+        remote_path: &str,
+        username: &str,
+    ) -> Result<Self, String> {
+        let password = get_nextcloud_password(base_url, username)?;
+        Self::with_password(base_url, remote_path, username, password)
+    }
+
+    pub fn with_password(
+        base_url: &str,
+        remote_path: &str,
+        username: &str,
+        password: String,
+    ) -> Result<Self, String> {
+        let trimmed_base = base_url.trim().trim_end_matches('/').to_string();
+        if trimmed_base.is_empty() {
+            return Err("Nextcloud base_url cannot be empty".into());
+        }
+        let parsed = Url::parse(&trimmed_base)
+            .map_err(|e| format!("invalid Nextcloud base_url '{trimmed_base}': {e}"))?;
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err(format!("unsupported Nextcloud URL scheme: {}", parsed.scheme()));
+        }
+
+        let http = crate::build_http_client()?;
+
+        let clean_root = normalize_rel_path(remote_path);
+        Ok(Self {
+            http,
+            base_url: trimmed_base,
+            username: username.trim().to_string(),
+            password,
+            remote_root: clean_root,
+            created_dirs: Arc::new(Mutex::new(HashSet::new())),
+        })
+    }
+
+    /// Raw DAV prefix path (decoded), e.g. `/remote.php/dav/files/aureus/SyncBear`.
+    pub fn dav_root_path(&self) -> String {
+        let user_clean = self.username.trim_matches('/');
+        if self.remote_root.is_empty() {
+            format!("/remote.php/dav/files/{user_clean}")
+        } else {
+            format!("/remote.php/dav/files/{user_clean}/{}", self.remote_root)
+        }
+    }
+
+    /// Full encoded URL for a relative path (or root when `rel_path` is empty).
+    pub fn build_url(&self, rel_path: &str, is_dir: bool) -> String {
+        let base_parsed = Url::parse(&self.base_url).expect("validated in constructor");
+        let base_prefix = base_parsed.path().trim_end_matches('/');
+        let mut encoded_segments = Vec::new();
+        if !base_prefix.is_empty() {
+            for seg in base_prefix.split('/').filter(|s| !s.is_empty()) {
+                encoded_segments.push(encode_segment(seg));
+            }
+        }
+        encoded_segments.push("remote.php".into());
+        encoded_segments.push("dav".into());
+        encoded_segments.push("files".into());
+        encoded_segments.push(encode_segment(&self.username));
+
+        for seg in self.remote_root.split('/').filter(|s| !s.is_empty()) {
+            encoded_segments.push(encode_segment(seg));
+        }
+        for seg in rel_path.split('/').filter(|s| !s.is_empty()) {
+            encoded_segments.push(encode_segment(seg));
+        }
+
+        let origin = format!(
+            "{}://{}{}",
+            base_parsed.scheme(),
+            base_parsed.host_str().unwrap_or(""),
+            base_parsed
+                .port()
+                .map(|p| format!(":{p}"))
+                .unwrap_or_default()
+        );
+        let suffix = if is_dir { "/" } else { "" };
+        format!("{origin}/{}{suffix}", encoded_segments.join("/"))
+    }
+
+    pub async fn test_connection(&self) -> Result<String, String> {
+        let method = Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
+        let url = self.build_url("", true);
+        let resp = self
+            .http
+            .request(method, &url)
+            .basic_auth(&self.username, Some(&self.password))
+            .header("Depth", "0")
+            .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+            .body(PROPFIND_BODY)
+            .send()
+            .await
+            .map_err(|e| format!("Nextcloud request failed: {e}"))?;
+
+        let status = resp.status();
+        if status == StatusCode::MULTI_STATUS || status.is_success() {
+            Ok(format!("Connected to Nextcloud WebDAV ({url})"))
+        } else if status == StatusCode::NOT_FOUND {
+            Err(format!(
+                "Nextcloud remote folder not found ({url}); create it or adjust remote_path"
+            ))
+        } else {
+            Err(format!("Nextcloud returned HTTP {status} for {url}"))
+        }
+    }
+
+    pub async fn list_remote(&self, ignores: &[String]) -> Result<Vec<NextcloudEntry>, String> {
+        let mut results = Vec::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(String::new());
+
+        let base_parsed = Url::parse(&self.base_url).map_err(|e| e.to_string())?;
+        let base_path_prefix = base_parsed.path().trim_end_matches('/');
+        let dav_prefix = if base_path_prefix.is_empty() {
+            self.dav_root_path()
+        } else {
+            format!("{base_path_prefix}{}", self.dav_root_path())
+        };
+
+        while let Some(dir_rel) = queue.pop_front() {
+            let entries = self.propfind_dir(&dir_rel, &dav_prefix).await?;
+            for entry in entries {
+                if entry.rel_path.is_empty() || entry.rel_path == dir_rel {
+                    continue;
+                }
+                if matches_ignore(&entry.rel_path, ignores) {
+                    continue;
+                }
+                if entry.is_dir {
+                    queue.push_back(entry.rel_path);
+                } else {
+                    results.push(entry);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    async fn propfind_dir(
+        &self,
+        dir_rel: &str,
+        dav_prefix: &str,
+    ) -> Result<Vec<NextcloudEntry>, String> {
+        let method = Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
+        let url = self.build_url(dir_rel, true);
+        let resp = self
+            .http
+            .request(method, &url)
+            .basic_auth(&self.username, Some(&self.password))
+            .header("Depth", "1")
+            .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+            .body(PROPFIND_BODY)
+            .send()
+            .await
+            .map_err(|e| format!("PROPFIND {url} failed: {e}"))?;
+
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND && dir_rel.is_empty() {
+            return Ok(Vec::new());
+        }
+        if status != StatusCode::MULTI_STATUS && !status.is_success() {
+            return Err(format!("PROPFIND {url} returned HTTP {status}"));
+        }
+
+        let xml = resp
+            .text()
+            .await
+            .map_err(|e| format!("failed reading PROPFIND body: {e}"))?;
+        parse_propfind_xml(&xml, dav_prefix)
+    }
+
+    pub async fn ensure_parent_dirs(&self, rel_path: &str) -> Result<(), String> {
+        let parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() <= 1 && self.remote_root.is_empty() {
+            return Ok(());
+        }
+
+        // Ensure remote_root itself exists first if configured.
+        if !self.remote_root.is_empty() {
+            let mut root_acc = String::new();
+            for seg in self.remote_root.split('/').filter(|s| !s.is_empty()) {
+                if !root_acc.is_empty() {
+                    root_acc.push('/');
+                }
+                root_acc.push_str(seg);
+                let cache_key = format!("__root__/{root_acc}");
+                if !self.created_dirs.lock().await.contains(&cache_key) {
+                    let url = self.build_base_dav_dir_url(&root_acc);
+                    self.mkcol_url(&url).await?;
+                    self.created_dirs.lock().await.insert(cache_key);
+                }
+            }
+        }
+
+        let mut acc = String::new();
+        for seg in &parts[..parts.len().saturating_sub(1)] {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(seg);
+            if self.created_dirs.lock().await.contains(&acc) {
+                continue;
+            }
+            let url = self.build_url(&acc, true);
+            self.mkcol_url(&url).await?;
+            self.created_dirs.lock().await.insert(acc.clone());
+        }
+        Ok(())
+    }
+
+    fn build_base_dav_dir_url(&self, root_subpath: &str) -> String {
+        let base_parsed = Url::parse(&self.base_url).expect("validated in constructor");
+        let base_prefix = base_parsed.path().trim_end_matches('/');
+        let mut encoded_segments = Vec::new();
+        if !base_prefix.is_empty() {
+            for seg in base_prefix.split('/').filter(|s| !s.is_empty()) {
+                encoded_segments.push(encode_segment(seg));
+            }
+        }
+        encoded_segments.push("remote.php".into());
+        encoded_segments.push("dav".into());
+        encoded_segments.push("files".into());
+        encoded_segments.push(encode_segment(&self.username));
+        for seg in root_subpath.split('/').filter(|s| !s.is_empty()) {
+            encoded_segments.push(encode_segment(seg));
+        }
+        let origin = format!(
+            "{}://{}{}",
+            base_parsed.scheme(),
+            base_parsed.host_str().unwrap_or(""),
+            base_parsed
+                .port()
+                .map(|p| format!(":{p}"))
+                .unwrap_or_default()
+        );
+        format!("{origin}/{}/", encoded_segments.join("/"))
+    }
+
+    async fn mkcol_url(&self, url: &str) -> Result<(), String> {
+        let method = Method::from_bytes(b"MKCOL").map_err(|e| e.to_string())?;
+        let resp = self
+            .http
+            .request(method, url)
+            .basic_auth(&self.username, Some(&self.password))
+            .send()
+            .await
+            .map_err(|e| format!("MKCOL {url} failed: {e}"))?;
+
+        let status = resp.status();
+        // 201 Created, 405 Method Not Allowed (already exists), 301/302 redirect.
+        if status.is_success()
+            || status == StatusCode::METHOD_NOT_ALLOWED
+            || status.is_redirection()
+        {
+            Ok(())
+        } else {
+            Err(format!("MKCOL {url} returned HTTP {status}"))
+        }
+    }
+
+    pub async fn download_file(
+        &self,
+        rel_path: &str,
+        local_dst: &Path,
+        expected_mtime_ms: Option<i64>,
+        pool: &BufferPool,
+    ) -> Result<u64, String> {
+        let _transfer_permit = pool
+            .acquire_transfer()
+            .await
+            .map_err(|e| format!("transfer semaphore closed: {e}"))?;
+
+        if let Some(parent) = local_dst.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+
+        let url = self.build_url(rel_path, false);
+        let resp = self
+            .http
+            .get(&url)
+            .basic_auth(&self.username, Some(&self.password))
+            .send()
+            .await
+            .map_err(|e| format!("GET {url} failed: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("GET {url} returned HTTP {}", resp.status()));
+        }
+
+        let tmp_path = temp_path_for(local_dst);
+        let mut writer = tokio::fs::File::create(&tmp_path)
+            .await
+            .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+
+        let mut total: u64 = 0;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk_res) = stream.next().await {
+            let _chunk_permit = pool
+                .acquire_chunk()
+                .await
+                .map_err(|e| format!("chunk semaphore closed: {e}"))?;
+            let chunk = match chunk_res {
+                Ok(b) => b,
+                Err(e) => {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(format!("stream read {url}: {e}"));
+                }
+            };
+            if let Err(e) = writer.write_all(&chunk).await {
+                drop(writer);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(format!("write {}: {e}", tmp_path.display()));
+            }
+            total += chunk.len() as u64;
+        }
+
+        if let Err(e) = writer.flush().await {
+            drop(writer);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(format!("flush {}: {e}", tmp_path.display()));
+        }
+
+        if let Some(ms) = expected_mtime_ms.filter(|&m| m > 0) {
+            let std_file = writer.into_std().await;
+            let _ = std_file.set_modified(UNIX_EPOCH + Duration::from_millis(ms as u64));
+        } else {
+            drop(writer);
+        }
+
+        if let Err(e) = tokio::fs::rename(&tmp_path, local_dst).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(format!(
+                "rename {} -> {}: {e}",
+                tmp_path.display(),
+                local_dst.display()
+            ));
+        }
+
+        Ok(total)
+    }
+
+    pub async fn upload_file(
+        &self,
+        rel_path: &str,
+        local_src: &Path,
+        pool: &BufferPool,
+    ) -> Result<Option<String>, String> {
+        let _transfer_permit = pool
+            .acquire_transfer()
+            .await
+            .map_err(|e| format!("transfer semaphore closed: {e}"))?;
+
+        self.ensure_parent_dirs(rel_path).await?;
+
+        let meta = tokio::fs::metadata(local_src)
+            .await
+            .map_err(|e| format!("stat {}: {e}", local_src.display()))?;
+        let content_len = meta.len();
+        let src_path = local_src.to_path_buf();
+        let chunk_size = pool.chunk_size().max(4096);
+        let pool_c = pool.clone();
+
+        let (tx, rx) = mpsc::channel::<Result<ChunkItem, std::io::Error>>(2);
+        let reader_handle = tokio::spawn(async move {
+            let mut file = match tokio::fs::File::open(&src_path).await {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            };
+            loop {
+                let Ok(permit) = pool_c.acquire_chunk().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; chunk_size];
+                match file.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        if tx
+                            .send(Ok(ChunkItem {
+                                bytes: Bytes::from(buf),
+                                _permit: permit,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            match rx.recv().await {
+                Some(Ok(item)) => Some((Ok::<Bytes, std::io::Error>(item.bytes), rx)),
+                Some(Err(err)) => Some((Err(err), rx)),
+                None => None,
+            }
+        });
+
+        let url = self.build_url(rel_path, false);
+        let resp = self
+            .http
+            .put(&url)
+            .basic_auth(&self.username, Some(&self.password))
+            .header(CONTENT_LENGTH, content_len)
+            .body(reqwest::Body::wrap_stream(body_stream))
+            .send()
+            .await
+            .map_err(|e| format!("PUT {url} failed: {e}"))?;
+
+        let _ = reader_handle.await;
+
+        if !resp.status().is_success() {
+            return Err(format!("PUT {url} returned HTTP {}", resp.status()));
+        }
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim_matches('"').to_string());
+        Ok(etag)
+    }
+
+    pub async fn delete_remote(&self, rel_path: &str) -> Result<(), String> {
+        let url = self.build_url(rel_path, false);
+        let resp = self
+            .http
+            .delete(&url)
+            .basic_auth(&self.username, Some(&self.password))
+            .send()
+            .await
+            .map_err(|e| format!("DELETE {url} failed: {e}"))?;
+        let status = resp.status();
+        if status.is_success() || status == StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!("DELETE {url} returned HTTP {status}"))
+        }
+    }
+}
+
+const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:">
+  <d:prop>
+    <d:getcontentlength/>
+    <d:getlastmodified/>
+    <d:getetag/>
+    <d:resourcetype/>
+  </d:prop>
+</d:propfind>"#;
+
+fn encode_segment(seg: &str) -> String {
+    utf8_percent_encode(seg, SEGMENT_ENCODE_SET).to_string()
+}
+
+fn normalize_rel_path(raw: &str) -> String {
+    raw.split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+#[derive(Default)]
+struct RawPropstat {
+    ok: bool,
+    is_dir: bool,
+    size: i64,
+    mtime_ms: i64,
+    etag: Option<String>,
+}
+
+/// Parse a WebDAV `PROPFIND` XML multistatus response into `NextcloudEntry` values.
+pub fn parse_propfind_xml(xml: &str, dav_prefix: &str) -> Result<Vec<NextcloudEntry>, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut entries = Vec::new();
+    let mut in_response = false;
+    let mut in_propstat = false;
+    let mut in_resourcetype = false;
+    let mut current_tag = String::new();
+
+    let mut href: Option<String> = None;
+    let mut propstats: Vec<RawPropstat> = Vec::new();
+    let mut cur_ps = RawPropstat::default();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                match name.as_str() {
+                    "response" => {
+                        in_response = true;
+                        href = None;
+                        propstats.clear();
+                    }
+                    "propstat" if in_response => {
+                        in_propstat = true;
+                        cur_ps = RawPropstat::default();
+                    }
+                    "resourcetype" if in_propstat => {
+                        in_resourcetype = true;
+                    }
+                    "collection" if in_resourcetype => {
+                        cur_ps.is_dir = true;
+                    }
+                    _ => {}
+                }
+                current_tag = name;
+            }
+            Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                if name == "collection" && in_resourcetype {
+                    cur_ps.is_dir = true;
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if !in_response {
+                    continue;
+                }
+                let text = e
+                    .decode()
+                    .map_err(|err| format!("XML decode error: {err}"))?
+                    .into_owned();
+                if current_tag == "href" && !in_propstat {
+                    href = Some(text);
+                } else if in_propstat {
+                    match current_tag.as_str() {
+                        "status" => {
+                            cur_ps.ok = text.contains(" 200 ");
+                        }
+                        "getcontentlength" => {
+                            if let Ok(sz) = text.trim().parse::<i64>() {
+                                cur_ps.size = sz;
+                            }
+                        }
+                        "getlastmodified" => {
+                            if let Some(ms) = parse_rfc2822_to_epoch_ms(&text) {
+                                cur_ps.mtime_ms = ms;
+                            }
+                        }
+                        "getetag" => {
+                            let clean = text.trim().trim_matches('"').to_string();
+                            if !clean.is_empty() {
+                                cur_ps.etag = Some(clean);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                match name.as_str() {
+                    "resourcetype" => in_resourcetype = false,
+                    "propstat" if in_propstat => {
+                        in_propstat = false;
+                        propstats.push(std::mem::take(&mut cur_ps));
+                    }
+                    "response" if in_response => {
+                        in_response = false;
+                        if let Some(raw_href) = href.take() {
+                            let chosen = propstats
+                                .iter()
+                                .find(|p| p.ok)
+                                .or_else(|| propstats.first());
+                            if let Some(ps) = chosen {
+                                if let Some(rel) = href_to_rel_path(&raw_href, dav_prefix) {
+                                    entries.push(NextcloudEntry {
+                                        rel_path: rel,
+                                        is_dir: ps.is_dir,
+                                        size: ps.size,
+                                        mtime_ms: ps.mtime_ms,
+                                        etag: ps.etag.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                current_tag.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("PROPFIND XML parse error: {e}")),
+            _ => {}
+        }
+    }
+
+    Ok(entries)
+}
+
+fn href_to_rel_path(raw_href: &str, dav_prefix: &str) -> Option<String> {
+    let path_only = if raw_href.starts_with("http://") || raw_href.starts_with("https://") {
+        Url::parse(raw_href).ok()?.path().to_string()
+    } else {
+        raw_href.to_string()
+    };
+    let decoded_href = percent_decode_str(&path_only).decode_utf8_lossy();
+    let trimmed_href = decoded_href.trim_end_matches('/');
+    let trimmed_prefix = dav_prefix.trim_end_matches('/');
+
+    if trimmed_href == trimmed_prefix {
+        return Some(String::new());
+    }
+    let rest = trimmed_href.strip_prefix(trimmed_prefix)?;
+    let rel = rest.trim_start_matches('/').to_string();
+    Some(rel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_url_encodes_spaces_and_subpaths() {
+        let client = NextcloudClient::with_password(
+            "https://cloud.example.com/",
+            "/Sync Bear/",
+            "aureus",
+            "secret".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            client.build_url("folder one/notes final.txt", false),
+            "https://cloud.example.com/remote.php/dav/files/aureus/Sync%20Bear/folder%20one/notes%20final.txt"
+        );
+        assert_eq!(
+            client.build_url("", true),
+            "https://cloud.example.com/remote.php/dav/files/aureus/Sync%20Bear/"
+        );
+    }
+
+    #[test]
+    fn test_parse_propfind_xml_mixed_namespaces() {
+        let xml = r#"<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:">
+          <d:response>
+            <d:href>/remote.php/dav/files/aureus/SyncBear/</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:resourcetype><d:collection/></d:resourcetype>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/remote.php/dav/files/aureus/SyncBear/My%20Docs/</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:resourcetype><d:collection/></d:resourcetype>
+                <d:getlastmodified>Tue, 14 Nov 2023 22:13:20 GMT</d:getlastmodified>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/remote.php/dav/files/aureus/SyncBear/hello%20world.txt</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:getcontentlength>42</d:getcontentlength>
+                <d:getlastmodified>Tue, 14 Nov 2023 22:13:20 GMT</d:getlastmodified>
+                <d:getetag>"abc123"</d:getetag>
+                <d:resourcetype/>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+        </d:multistatus>"#;
+
+        let parsed = parse_propfind_xml(xml, "/remote.php/dav/files/aureus/SyncBear").unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].rel_path, "");
+        assert!(parsed[0].is_dir);
+
+        assert_eq!(parsed[1].rel_path, "My Docs");
+        assert!(parsed[1].is_dir);
+
+        assert_eq!(parsed[2].rel_path, "hello world.txt");
+        assert!(!parsed[2].is_dir);
+        assert_eq!(parsed[2].size, 42);
+        assert_eq!(parsed[2].mtime_ms, 1_700_000_000_000);
+        assert_eq!(parsed[2].etag.as_deref(), Some("abc123"));
+    }
+}

@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use syncbear_core::{
-    expand_tilde, install_autostart_service, is_autostart_installed, open_state_db,
+    credentials, expand_tilde, install_autostart_service, is_autostart_installed, open_state_db,
     remove_autostart_service, run_local_or_nas_pair_with_budget, systemd_unit_path, AppConfig,
     Endpoint, RamBudget, SyncDirection, SyncPair, SyncReport,
 };
@@ -117,11 +117,26 @@ fn run_wizard(force_advanced: bool) {
         "5" => Endpoint::Local {
             path: expand_tilde(&PathBuf::from(prompt_line("Secondary local path", "/tmp/syncbear-target"))),
         },
-        _ => Endpoint::Nextcloud {
-            base_url: prompt_line("Nextcloud URL", "https://cloud.example.com"),
-            remote_path: prompt_line("Remote folder path", "/SyncBear"),
-            username: prompt_line("Username", "aureus"),
-        },
+        _ => {
+            let base_url = prompt_line("Nextcloud URL", "https://cloud.example.com");
+            let remote_path = prompt_line("Remote folder path", "/SyncBear");
+            let username = prompt_line("Username", "aureus");
+            let pw = prompt_line(
+                "Nextcloud app password (saved in Secret Service; leave blank to use SYNCBEAR_NC_PASSWORD)",
+                "",
+            );
+            if !pw.is_empty() {
+                match credentials::set_nextcloud_password(&base_url, &username, &pw) {
+                    Ok(()) => println!("Saved Nextcloud password in Secret Service keyring."),
+                    Err(e) => eprintln!("Warning: could not store password in keyring: {e}"),
+                }
+            }
+            Endpoint::Nextcloud {
+                base_url,
+                remote_path,
+                username,
+            }
+        }
     };
 
     let dir_raw = prompt_line("Direction (bidirectional / upload / download)", "bidirectional");

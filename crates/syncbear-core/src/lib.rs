@@ -1,4 +1,21 @@
+pub mod credentials;
+pub mod providers;
 pub mod timeparse;
+
+static INIT_RUSTLS: std::sync::Once = std::sync::Once::new();
+
+/// Build a shared-config `reqwest::Client` using the `ring` rustls crypto provider.
+pub fn build_http_client() -> std::result::Result<reqwest::Client, String> {
+    INIT_RUSTLS.call_once(|| {
+        // Use `ring` to avoid system aws-lc symbol-prefix mismatches on Arch/CachyOS.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))
+}
 
 use rusqlite::{params, Connection, Result};
 use serde::{Deserialize, Serialize};
