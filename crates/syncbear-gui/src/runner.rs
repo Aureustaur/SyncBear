@@ -3,16 +3,17 @@ use crate::selective::{merge_local_and_remote_children, MergedDirChild};
 use eframe::egui;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use syncbear_core::providers::gdrive::{oauth2_loopback_sign_in, GoogleDriveDriver};
 use syncbear_core::providers::nextcloud::{login_flow_v2_interactive, NextcloudClient};
 use syncbear_core::providers::StorageDriver;
 use syncbear_core::timeparse::format_utc_compact;
 use syncbear_core::{
     cleanup_deselected_local_only, list_endpoint_dir_children, list_endpoint_subdirs,
-    resolve_conflict, run_sync_pair_async_with_options, scan_pair_conflicts, start_pair_watcher,
-    test_endpoint_connection, AppConfig, BufferPool, ConflictRecord, ConflictResolution,
-    DeletePolicy, DirChild, Endpoint, SyncPair, SyncProgress, SyncReport,
+    preview_sync_pair_async_with_guard, resolve_conflict, run_sync_pair_async_with_options,
+    scan_pair_conflicts, start_pair_watcher, test_endpoint_connection, AppConfig, BufferPool,
+    ConflictRecord, ConflictResolution, DeletePolicy, DirChild, Endpoint, SyncPair,
+    SyncPlanPreview, SyncProgress, SyncReport,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -64,6 +65,14 @@ pub struct SelectiveTreeState {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct PreviewState {
+    pub loading: bool,
+    pub pair_id: String,
+    pub pair_name: String,
+    pub result: Option<Result<SyncPlanPreview, String>>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct RunnerSnapshot {
     pub global_paused: bool,
     pub syncing_all: bool,
@@ -80,12 +89,14 @@ pub struct RunnerSnapshot {
     pub auth_result: Option<Result<String, String>>,
     pub nc_login_info: Option<(String, String)>,
     pub conflicts: Vec<ConflictRecord>,
+    pub preview: PreviewState,
 }
 
 #[derive(Debug)]
 pub enum RunnerCommand {
     SyncAll,
     SyncPair(String),
+    PreviewPair(String),
     ReloadConfig,
     SetPaused(bool),
     ClearActivity,
@@ -164,22 +175,41 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                 };
                 refresh_conflicts(&cfg_clone, &status_tx, &ctx).await;
 
-                let mut ticker = tokio::time::interval(Duration::from_secs(60));
+                let mut ticker = tokio::time::interval(Duration::from_secs(5));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 ticker.tick().await;
+                let mut last_run_by_pair: HashMap<String, Instant> = HashMap::new();
 
                 loop {
                     tokio::select! {
                         _ = ticker.tick() => {
                             let paused = status_tx.borrow().global_paused;
                             if !paused {
-                                run_all_pairs(&cfg_clone, &status_tx, &ctx).await;
+                                let cfg_snap = cfg_clone.read().expect("cfg lock").clone();
+                                let now = Instant::now();
+                                let due_pairs: Vec<SyncPair> = cfg_snap
+                                    .pairs
+                                    .iter()
+                                    .filter(|p| p.enabled)
+                                    .filter(|p| {
+                                        let interval = Duration::from_secs(p.poll_interval_secs.max(10));
+                                        last_run_by_pair
+                                            .get(&p.id)
+                                            .is_none_or(|prev| now.duration_since(*prev) >= interval)
+                                    })
+                                    .cloned()
+                                    .collect();
+                                for pair in due_pairs {
+                                    last_run_by_pair.insert(pair.id.clone(), Instant::now());
+                                    execute_pair_with_status(&cfg_snap, &pair, &status_tx, &ctx).await;
+                                }
                             }
                         }
                         maybe_dirty = watch_rx.recv() => {
                             if let Some(pair_id) = maybe_dirty {
                                 let paused = status_tx.borrow().global_paused;
                                 if !paused {
+                                    last_run_by_pair.insert(pair_id.clone(), Instant::now());
                                     run_single_pair_by_id(&cfg_clone, &pair_id, &status_tx, &ctx).await;
                                 }
                             }
@@ -187,10 +217,60 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                         cmd = cmd_rx.recv() => {
                             match cmd {
                                 Some(RunnerCommand::SyncAll) => {
+                                    let now = Instant::now();
+                                    {
+                                        let cfg_snap = cfg_clone.read().expect("cfg lock");
+                                        for p in cfg_snap.pairs.iter().filter(|p| p.enabled) {
+                                            last_run_by_pair.insert(p.id.clone(), now);
+                                        }
+                                    }
                                     run_all_pairs(&cfg_clone, &status_tx, &ctx).await;
                                 }
                                 Some(RunnerCommand::SyncPair(pair_id)) => {
+                                    last_run_by_pair.insert(pair_id.clone(), Instant::now());
                                     run_single_pair_by_id(&cfg_clone, &pair_id, &status_tx, &ctx).await;
+                                }
+                                Some(RunnerCommand::PreviewPair(pair_id)) => {
+                                    let (db_path, guard, pair_opt) = {
+                                        let cfg_snap = cfg_clone.read().expect("cfg lock");
+                                        let p = cfg_snap
+                                            .pairs
+                                            .iter()
+                                            .find(|p| p.id == pair_id)
+                                            .cloned();
+                                        (
+                                            cfg_snap.db_path.clone(),
+                                            cfg_snap.delete_guard.clone(),
+                                            p,
+                                        )
+                                    };
+                                    if let Some(pair) = pair_opt {
+                                        let effective_db = pair
+                                            .db_path_override
+                                            .as_deref()
+                                            .unwrap_or(&db_path)
+                                            .to_path_buf();
+                                        status_tx.send_modify(|s| {
+                                            s.preview = PreviewState {
+                                                loading: true,
+                                                pair_id: pair.id.clone(),
+                                                pair_name: pair.name.clone(),
+                                                result: None,
+                                            };
+                                        });
+                                        ctx.request_repaint();
+                                        let res = preview_sync_pair_async_with_guard(
+                                            &effective_db,
+                                            &pair,
+                                            &guard,
+                                        )
+                                        .await;
+                                        status_tx.send_modify(|s| {
+                                            s.preview.loading = false;
+                                            s.preview.result = Some(res);
+                                        });
+                                        ctx.request_repaint();
+                                    }
                                 }
                                 Some(RunnerCommand::ReloadConfig) => {
                                     let cfg_snap = cfg_clone.read().expect("cfg lock").clone();

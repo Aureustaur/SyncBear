@@ -224,6 +224,7 @@ fn run_wizard(force_advanced: bool) {
         db_path_override: None,
         ignore_patterns: vec!["*.tmp".into(), "*.part".into(), ".DS_Store".into()],
         excluded_paths: Vec::new(),
+        poll_interval_secs: 60,
     });
 
     match open_state_db(&cfg.db_path) {
@@ -415,6 +416,9 @@ fn main() {
                 budget.max_concurrent_transfers,
                 budget.worker_threads,
             );
+            if budget.max_bandwidth_kbps > 0 {
+                println!("Bandwidth cap: {} KB/s", budget.max_bandwidth_kbps);
+            }
             println!("Delete Guard: {:?} | Bulk limit: {} (enabled: {})",
                 cfg.delete_guard.policy,
                 cfg.delete_guard.max_deletions_per_run,

@@ -417,6 +417,7 @@ impl NextcloudClient {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
                 return Err(format!("write {}: {e}", tmp_path.display()));
             }
+            pool.throttle_bytes(chunk.len()).await;
             total += chunk.len() as u64;
         }
 
@@ -483,6 +484,7 @@ impl NextcloudClient {
                 match file.read(&mut buf).await {
                     Ok(0) => break,
                     Ok(n) => {
+                        pool_c.throttle_bytes(n).await;
                         buf.truncate(n);
                         if tx
                             .send(Ok(ChunkItem {

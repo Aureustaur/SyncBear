@@ -46,17 +46,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
-/// Memory and concurrency budget enforced across every transfer.
+/// Memory, concurrency, and optional bandwidth budget enforced across every transfer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RamBudget {
     pub max_buffer_pool_mb: usize,
     pub max_concurrent_transfers: usize,
     pub chunk_size_kb: usize,
     pub worker_threads: usize,
+    /// Maximum aggregate transfer bandwidth in KB/s (`0` = unlimited).
+    #[serde(default)]
+    pub max_bandwidth_kbps: u64,
 }
 
 impl Default for RamBudget {
@@ -66,6 +69,7 @@ impl Default for RamBudget {
             max_concurrent_transfers: 4,
             chunk_size_kb: 1024,
             worker_threads: 4,
+            max_bandwidth_kbps: 0,
         }
     }
 }
@@ -105,25 +109,66 @@ impl RamBudget {
     }
 }
 
-/// Semaphore-backed transfer and chunk-buffer pool bounding RAM usage.
+struct BandwidthLimiter {
+    bytes_per_sec: u64,
+    next_slot: Mutex<tokio::time::Instant>,
+}
+
+/// Semaphore-backed transfer and chunk-buffer pool bounding RAM usage (and optional bandwidth).
 #[derive(Clone)]
 pub struct BufferPool {
     chunk_permits: Arc<Semaphore>,
     transfer_permits: Arc<Semaphore>,
     chunk_size: usize,
     total_chunks: usize,
+    limiter: Option<Arc<BandwidthLimiter>>,
 }
 
 impl BufferPool {
     pub fn from_budget(budget: &RamBudget) -> std::result::Result<Self, String> {
         budget.validate()?;
         let total_chunks = budget.total_chunk_permits();
+        let limiter = if budget.max_bandwidth_kbps > 0 {
+            Some(Arc::new(BandwidthLimiter {
+                bytes_per_sec: budget.max_bandwidth_kbps.saturating_mul(1024).max(1024),
+                next_slot: Mutex::new(tokio::time::Instant::now()),
+            }))
+        } else {
+            None
+        };
         Ok(Self {
             chunk_permits: Arc::new(Semaphore::new(total_chunks)),
             transfer_permits: Arc::new(Semaphore::new(budget.max_concurrent_transfers)),
             chunk_size: budget.chunk_bytes(),
             total_chunks,
+            limiter,
         })
+    }
+
+    pub async fn throttle_bytes(&self, bytes: usize) {
+        let Some(lim) = &self.limiter else {
+            return;
+        };
+        if bytes == 0 {
+            return;
+        }
+        let nanos = ((bytes as u128).saturating_mul(1_000_000_000))
+            / (lim.bytes_per_sec as u128).max(1);
+        let dur = std::time::Duration::from_nanos(nanos.min(u64::MAX as u128) as u64);
+        let wake_at = {
+            let mut next = lim.next_slot.lock().await;
+            let now = tokio::time::Instant::now();
+            if *next < now {
+                *next = now;
+            }
+            let target = *next + dur;
+            *next = target;
+            target
+        };
+        let now = tokio::time::Instant::now();
+        if wake_at > now {
+            tokio::time::sleep_until(wake_at).await;
+        }
     }
 
     pub async fn acquire_transfer(
@@ -327,6 +372,10 @@ pub enum SyncDirection {
     DownloadOnly,
 }
 
+fn default_poll_interval_secs() -> u64 {
+    60
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncPair {
     pub id: String,
@@ -339,6 +388,8 @@ pub struct SyncPair {
     pub ignore_patterns: Vec<String>,
     #[serde(default)]
     pub excluded_paths: Vec<String>,
+    #[serde(default = "default_poll_interval_secs")]
+    pub poll_interval_secs: u64,
 }
 
 impl SyncPair {
@@ -738,6 +789,7 @@ pub async fn stream_copy_bounded(
             if n == 0 {
                 break;
             }
+            pool.throttle_bytes(n).await;
             writer.write_all(&buf[..n]).await?;
             total += n as u64;
         }
@@ -1591,6 +1643,7 @@ mod tests {
             db_path_override: None,
             ignore_patterns: vec!["*.tmp".into()],
             excluded_paths: vec![],
+            poll_interval_secs: 60,
         }
     }
 
@@ -1604,8 +1657,46 @@ mod tests {
             max_concurrent_transfers: 4,
             chunk_size_kb: 1024,
             worker_threads: 2,
+            max_bandwidth_kbps: 0,
         };
         assert!(too_small.validate().is_err());
+    }
+
+    #[test]
+    fn test_buffer_pool_bandwidth_throttle() {
+        let budget = RamBudget {
+            max_bandwidth_kbps: 100,
+            ..RamBudget::default()
+        };
+        let pool = BufferPool::from_budget(&budget).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let start = std::time::Instant::now();
+        rt.block_on(async {
+            // 20 KB at 100 KB/s = ~200ms pacing across two calls.
+            pool.throttle_bytes(10 * 1024).await;
+            pool.throttle_bytes(10 * 1024).await;
+        });
+        assert!(start.elapsed() >= Duration::from_millis(150));
+    }
+
+    #[test]
+    fn test_sync_pair_default_poll_interval_serde() {
+        let raw = r#"{
+            "id": "p1",
+            "name": "Pair",
+            "enabled": true,
+            "direction": "bidirectional",
+            "source": { "type": "local", "path": "/tmp/src" },
+            "target": { "type": "local", "path": "/tmp/dst" },
+            "db_path_override": null,
+            "ignore_patterns": []
+        }"#;
+        let pair: SyncPair = serde_json::from_str(raw).unwrap();
+        assert_eq!(pair.poll_interval_secs, 60);
+        assert!(pair.excluded_paths.is_empty());
     }
 
     #[test]
@@ -1730,6 +1821,7 @@ mod tests {
             db_path_override: None,
             ignore_patterns: vec![],
             excluded_paths: vec![],
+            poll_interval_secs: 60,
         };
         let report =
             run_local_or_nas_pair_with_budget(&conn, &pair, &RamBudget::default()).unwrap();

@@ -1333,6 +1333,7 @@ mod tests {
             db_path_override: None,
             ignore_patterns: vec![],
             excluded_paths: vec![],
+            poll_interval_secs: 60,
         };
         let r = run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
         assert_eq!(r.uploaded, 1);
@@ -1351,6 +1352,7 @@ mod tests {
             db_path_override: None,
             ignore_patterns: vec![],
             excluded_paths: vec![],
+            poll_interval_secs: 60,
         };
         let err = run_sync_pair(&db, &dbx_pair, &RamBudget::default()).unwrap_err();
         assert!(err.contains("Dropbox driver not yet configured"));
@@ -1380,6 +1382,7 @@ mod tests {
             db_path_override: None,
             ignore_patterns: vec![],
             excluded_paths: vec![],
+            poll_interval_secs: 60,
         };
 
         let preview = preview_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
@@ -1415,6 +1418,7 @@ mod tests {
             db_path_override: None,
             ignore_patterns: vec![],
             excluded_paths: vec![],
+            poll_interval_secs: 60,
         };
 
         // Initial full sync copies both folders.
@@ -1473,6 +1477,7 @@ mod tests {
             db_path_override: None,
             ignore_patterns: vec![],
             excluded_paths: vec![],
+            poll_interval_secs: 60,
         };
 
         let r1 = run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
@@ -1535,6 +1540,7 @@ mod tests {
             db_path_override: None,
             ignore_patterns: vec![],
             excluded_paths: vec![],
+            poll_interval_secs: 60,
         };
 
         let no_del = DeleteGuardConfig {

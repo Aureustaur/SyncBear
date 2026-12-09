@@ -587,6 +587,7 @@ impl StorageDriver for GoogleDriveDriver {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
                 return Err(format!("write {}: {e}", tmp_path.display()));
             }
+            pool.throttle_bytes(chunk.len()).await;
             total += chunk.len() as u64;
         }
 
@@ -730,6 +731,7 @@ impl StorageDriver for GoogleDriveDriver {
                 if filled == 0 {
                     break;
                 }
+                pool.throttle_bytes(filled).await;
                 buf.truncate(filled);
                 let end = offset + filled as u64 - 1;
                 let range_hdr = format!("bytes {offset}-{end}/{total_size}");

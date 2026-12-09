@@ -345,6 +345,7 @@ mod tests {
             db_path_override: None,
             ignore_patterns: vec![],
             excluded_paths: vec![],
+            poll_interval_secs: 60,
         };
 
         let found = scan_pair_conflicts(&pair);

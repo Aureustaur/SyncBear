@@ -53,10 +53,13 @@ struct SyncBearGui {
     editing_pair_idx: Option<usize>,
     show_remote_browser: bool,
     show_selective_sync: bool,
+    show_preview_window: bool,
     selective_target: SelectiveTarget,
     selective_excluded_draft: Vec<String>,
     selective_expanded: HashSet<String>,
     wizard_excluded_paths: Vec<String>,
+    wizard_ignore_text: String,
+    wizard_poll_interval_input: String,
     pair_name: String,
     local_dir: String,
     target_kind: usize,
@@ -75,6 +78,7 @@ struct SyncBearGui {
     workers_input: String,
     threads_input: String,
     chunk_kb_input: String,
+    bandwidth_kbps_input: String,
     max_deletes_input: String,
     runner: RunnerHandle,
     tray_rx: Receiver<TrayEvent>,
@@ -115,6 +119,7 @@ impl SyncBearGui {
             workers_input: cfg.ram_budget.max_concurrent_transfers.to_string(),
             threads_input: cfg.ram_budget.worker_threads.to_string(),
             chunk_kb_input: cfg.ram_budget.chunk_size_kb.to_string(),
+            bandwidth_kbps_input: cfg.ram_budget.max_bandwidth_kbps.to_string(),
             max_deletes_input: cfg.delete_guard.max_deletions_per_run.to_string(),
             last_theme_mode: cfg.theme_mode,
             cfg_path,
@@ -128,10 +133,13 @@ impl SyncBearGui {
             editing_pair_idx: None,
             show_remote_browser: false,
             show_selective_sync: false,
+            show_preview_window: false,
             selective_target: SelectiveTarget::Wizard,
             selective_excluded_draft: Vec::new(),
             selective_expanded: HashSet::new(),
             wizard_excluded_paths: Vec::new(),
+            wizard_ignore_text: "*.tmp\n*.part\n.DS_Store".into(),
+            wizard_poll_interval_input: "60".into(),
             pair_name: "Nextcloud Docs".into(),
             local_dir: default_local,
             target_kind: 0,
@@ -202,6 +210,8 @@ impl SyncBearGui {
         self.direction_idx = 0;
         self.remote_or_mount = "/SyncBear".into();
         self.wizard_excluded_paths.clear();
+        self.wizard_ignore_text = "*.tmp\n*.part\n.DS_Store".into();
+        self.wizard_poll_interval_input = "60".into();
         self.nc_password.clear();
         self.gdrive_token.clear();
         self.show_wizard = true;
@@ -214,6 +224,8 @@ impl SyncBearGui {
         self.editing_pair_idx = Some(idx);
         self.pair_name = pair.name;
         self.wizard_excluded_paths = pair.excluded_paths;
+        self.wizard_ignore_text = pair.ignore_patterns.join("\n");
+        self.wizard_poll_interval_input = pair.poll_interval_secs.max(10).to_string();
         self.direction_idx = match pair.direction {
             SyncDirection::Bidirectional => 0,
             SyncDirection::UploadOnly => 1,
@@ -384,6 +396,13 @@ impl SyncBearGui {
         };
         let name = self.pair_name.trim().to_string();
         let excluded_paths = self.wizard_excluded_paths.clone();
+        let ignore_patterns = parse_ignore_text(&self.wizard_ignore_text);
+        let poll_interval_secs = self
+            .wizard_poll_interval_input
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(60)
+            .max(10);
 
         if let Some(edit_idx) = self.editing_pair_idx {
             let mut cleanup_cmd = None;
@@ -404,7 +423,9 @@ impl SyncBearGui {
                 existing.direction = direction;
                 existing.source = source;
                 existing.target = target;
+                existing.ignore_patterns = ignore_patterns;
                 existing.excluded_paths = excluded_paths;
+                existing.poll_interval_secs = poll_interval_secs;
             }
             self.editing_pair_idx = None;
             self.wizard_excluded_paths.clear();
@@ -429,8 +450,9 @@ impl SyncBearGui {
                 source,
                 target,
                 db_path_override: None,
-                ignore_patterns: vec!["*.tmp".into(), "*.part".into(), ".DS_Store".into()],
+                ignore_patterns,
                 excluded_paths,
+                poll_interval_secs,
             });
             self.wizard_excluded_paths.clear();
             self.nc_password.clear();
@@ -452,6 +474,9 @@ impl SyncBearGui {
         }
         if let Ok(kb) = self.chunk_kb_input.trim().parse::<usize>() {
             self.cfg.ram_budget.chunk_size_kb = kb;
+        }
+        if let Ok(kbps) = self.bandwidth_kbps_input.trim().parse::<u64>() {
+            self.cfg.ram_budget.max_bandwidth_kbps = kbps;
         }
         if let Ok(max_del) = self.max_deletes_input.trim().parse::<usize>() {
             self.cfg.delete_guard.max_deletions_per_run = max_del.max(1);
@@ -594,6 +619,7 @@ impl SyncBearGui {
         ui.add_space(6.0);
 
         let mut pair_to_sync: Option<String> = None;
+        let mut pair_to_preview: Option<String> = None;
         let mut pair_to_toggle: Option<usize> = None;
         let mut pair_to_edit: Option<usize> = None;
         let mut pair_to_selective: Option<usize> = None;
@@ -666,6 +692,16 @@ impl SyncBearGui {
                                     .color(self.applied_theme.accent),
                                 );
                             }
+                            if p.poll_interval_secs != 60 {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Every {}s",
+                                        p.poll_interval_secs
+                                    ))
+                                    .small()
+                                    .color(self.applied_theme.muted_text),
+                                );
+                            }
                         });
                     });
 
@@ -711,6 +747,9 @@ impl SyncBearGui {
                         {
                             pair_to_sync = Some(p.id.clone());
                         }
+                        if ui.button("Preview").clicked() {
+                            pair_to_preview = Some(p.id.clone());
+                        }
                         if ui.button(if p.enabled { "Pause" } else { "Enable" }).clicked() {
                             pair_to_toggle = Some(idx);
                         }
@@ -736,6 +775,10 @@ impl SyncBearGui {
 
         if let Some(id) = pair_to_sync {
             let _ = self.runner.cmd_tx.send(RunnerCommand::SyncPair(id));
+        }
+        if let Some(id) = pair_to_preview {
+            self.show_preview_window = true;
+            let _ = self.runner.cmd_tx.send(RunnerCommand::PreviewPair(id));
         }
         if let Some(idx) = pair_to_toggle {
             if let Some(p) = self.cfg.pairs.get_mut(idx) {
@@ -802,6 +845,13 @@ impl SyncBearGui {
 
                     ui.label("Chunk size (KB):");
                     ui.add(egui::TextEdit::singleline(&mut self.chunk_kb_input).desired_width(120.0));
+                    ui.end_row();
+
+                    ui.label("Bandwidth cap (KB/s, 0=unlimited):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.bandwidth_kbps_input)
+                            .desired_width(120.0),
+                    );
                     ui.end_row();
                 });
 
@@ -1319,6 +1369,40 @@ impl SyncBearGui {
                                     .small()
                                     .color(self.applied_theme.muted_text),
                             );
+                        });
+                        ui.end_row();
+
+                        ui.label("Poll interval (sec):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.wizard_poll_interval_input)
+                                .desired_width(120.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("Ignore patterns:");
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.wizard_ignore_text)
+                                    .desired_rows(3)
+                                    .desired_width(300.0),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.small_button("+ Rust/JS").clicked() {
+                                    append_ignore_preset(
+                                        &mut self.wizard_ignore_text,
+                                        &["target", "node_modules"],
+                                    );
+                                }
+                                if ui.small_button("+ Git").clicked() {
+                                    append_ignore_preset(&mut self.wizard_ignore_text, &[".git"]);
+                                }
+                                if ui.small_button("+ Temp/OS").clicked() {
+                                    append_ignore_preset(
+                                        &mut self.wizard_ignore_text,
+                                        &["*.tmp", "*.part", ".DS_Store", "Thumbs.db"],
+                                    );
+                                }
+                            });
                         });
                         ui.end_row();
                     });
@@ -1985,7 +2069,151 @@ impl eframe::App for SyncBearGui {
         self.draw_wizard_window(&ctx, &snapshot);
         self.draw_remote_browser_window(&ctx, &snapshot);
         self.draw_selective_sync_window(&ctx, &snapshot);
+        self.draw_preview_window(&ctx, &snapshot);
     }
+}
+
+impl SyncBearGui {
+    fn draw_preview_window(&mut self, ctx: &egui::Context, snapshot: &RunnerSnapshot) {
+        if !self.show_preview_window {
+            return;
+        }
+        let mut open = self.show_preview_window;
+        let mut close_now = false;
+        let mut sync_now_pair: Option<String> = None;
+        let title = if snapshot.preview.pair_name.is_empty() {
+            "Dry-Run Sync Preview".to_string()
+        } else {
+            format!("Dry-Run Preview — {}", snapshot.preview.pair_name)
+        };
+
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(540.0)
+            .default_height(420.0)
+            .show(ctx, |ui| {
+                if snapshot.preview.loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Scanning local folder, server, and baseline state (read-only)...");
+                    });
+                    return;
+                }
+
+                match &snapshot.preview.result {
+                    None => {
+                        ui.label(
+                            egui::RichText::new("No preview loaded.")
+                                .color(self.applied_theme.muted_text),
+                        );
+                    }
+                    Some(Err(err)) => {
+                        ui.colored_label(self.applied_theme.danger, format!("Preview failed: {err}"));
+                    }
+                    Some(Ok(plan)) => {
+                        if let Some(reason) = &plan.paused_reason {
+                            ui.colored_label(
+                                self.applied_theme.warning,
+                                format!("PAUSED: {reason}"),
+                            );
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Uploads: {}  •  Downloads: {}  •  Delete Local: {}  •  Delete Remote: {}  •  Conflicts: {}  •  Skipped: {}",
+                                plan.uploads.len(),
+                                plan.downloads.len(),
+                                plan.delete_local.len(),
+                                plan.delete_remote.len(),
+                                plan.conflicts.len(),
+                                plan.skipped
+                            ))
+                            .strong(),
+                        );
+                        ui.separator();
+
+                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            if plan.uploads.is_empty()
+                                && plan.downloads.is_empty()
+                                && plan.delete_local.is_empty()
+                                && plan.delete_remote.is_empty()
+                                && plan.conflicts.is_empty()
+                                && plan.warnings.is_empty()
+                            {
+                                ui.label(
+                                    egui::RichText::new("Everything is already in sync — no transfers or deletions planned.")
+                                        .color(self.applied_theme.success),
+                                );
+                            }
+                            for p in &plan.uploads {
+                                ui.colored_label(self.applied_theme.accent, format!("+ Upload: {p}"));
+                            }
+                            for p in &plan.downloads {
+                                ui.colored_label(self.applied_theme.success, format!("v Download: {p}"));
+                            }
+                            for p in &plan.delete_local {
+                                ui.colored_label(self.applied_theme.danger, format!("- Delete Local: {p}"));
+                            }
+                            for p in &plan.delete_remote {
+                                ui.colored_label(self.applied_theme.danger, format!("- Delete Remote: {p}"));
+                            }
+                            for p in &plan.conflicts {
+                                ui.colored_label(self.applied_theme.warning, format!("! Conflict: {p}"));
+                            }
+                            for w in &plan.warnings {
+                                ui.colored_label(self.applied_theme.warning, format!("Warning: {w}"));
+                            }
+                        });
+                    }
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if !snapshot.preview.pair_id.is_empty()
+                        && matches!(snapshot.preview.result, Some(Ok(_)))
+                    {
+                        let run_btn = egui::Button::new("Run Sync Now")
+                            .fill(self.applied_theme.accent);
+                        if ui.add(run_btn).clicked() {
+                            sync_now_pair = Some(snapshot.preview.pair_id.clone());
+                            close_now = true;
+                        }
+                    }
+                    if ui.button("Close").clicked() {
+                        close_now = true;
+                    }
+                });
+            });
+
+        if let Some(pid) = sync_now_pair {
+            let _ = self.runner.cmd_tx.send(RunnerCommand::SyncPair(pid));
+        }
+        self.show_preview_window = open && !close_now;
+    }
+}
+
+fn parse_ignore_text(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = raw
+        .split(['\n', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn append_ignore_preset(raw: &mut String, items: &[&str]) {
+    let mut existing = parse_ignore_text(raw);
+    for pat in items {
+        let s = (*pat).to_string();
+        if !existing.contains(&s) {
+            existing.push(s);
+        }
+    }
+    *raw = existing.join("\n");
 }
 
 fn direction_label(d: SyncDirection) -> &'static str {
