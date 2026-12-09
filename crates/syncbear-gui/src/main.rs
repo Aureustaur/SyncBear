@@ -604,41 +604,6 @@ impl SyncBearGui {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
 
-                egui::ComboBox::from_id_salt("theme_selector")
-                    .width(96.0)
-                    .selected_text(match self.cfg.theme_mode {
-                        ThemeMode::System => "System",
-                        ThemeMode::Light => "Light",
-                        ThemeMode::Dark => "Dark",
-                    })
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_value(&mut self.cfg.theme_mode, ThemeMode::System, "System")
-                            .changed()
-                        {
-                            self.sys_theme = probe_system_theme();
-                            self.applied_theme = apply_theme(ctx, self.cfg.theme_mode, &self.sys_theme);
-                            self.last_theme_mode = self.cfg.theme_mode;
-                            self.save_config();
-                        }
-                        if ui
-                            .selectable_value(&mut self.cfg.theme_mode, ThemeMode::Light, "Light")
-                            .changed()
-                        {
-                            self.applied_theme = apply_theme(ctx, self.cfg.theme_mode, &self.sys_theme);
-                            self.last_theme_mode = self.cfg.theme_mode;
-                            self.save_config();
-                        }
-                        if ui
-                            .selectable_value(&mut self.cfg.theme_mode, ThemeMode::Dark, "Dark")
-                            .changed()
-                        {
-                            self.applied_theme = apply_theme(ctx, self.cfg.theme_mode, &self.sys_theme);
-                            self.last_theme_mode = self.cfg.theme_mode;
-                            self.save_config();
-                        }
-                    });
-
                 let pause_lbl = if snapshot.global_paused {
                     "Resume"
                 } else {
@@ -864,11 +829,61 @@ impl SyncBearGui {
         ui.heading("Engine & System Settings");
         ui.add_space(6.0);
 
+        // Scroll so every card (including Desktop Integration) stays reachable on small windows.
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.draw_settings_cards(ui, ctx));
+    }
+
+    fn draw_theme_selector(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut selected = self.cfg.theme_mode;
+        egui::ComboBox::from_id_salt("theme_selector")
+            .width(180.0)
+            .selected_text(match selected {
+                ThemeMode::System => "System (follow desktop)",
+                ThemeMode::Light => "Light",
+                ThemeMode::Dark => "Dark",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut selected, ThemeMode::System, "System (follow desktop)");
+                ui.selectable_value(&mut selected, ThemeMode::Light, "Light");
+                ui.selectable_value(&mut selected, ThemeMode::Dark, "Dark");
+            });
+        if selected != self.cfg.theme_mode {
+            self.cfg.theme_mode = selected;
+            if selected == ThemeMode::System {
+                self.sys_theme = probe_system_theme();
+            }
+            self.applied_theme = apply_theme(ctx, selected, &self.sys_theme);
+            self.last_theme_mode = selected;
+            self.save_config();
+        }
+    }
+
+    fn draw_settings_cards(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let card = egui::Frame::new()
             .fill(self.applied_theme.card_bg)
             .stroke(self.applied_theme.card_stroke)
             .corner_radius(8)
             .inner_margin(egui::Margin::same(14));
+
+        card.show(ui, |ui| {
+            ui.strong("Appearance");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Theme:");
+                self.draw_theme_selector(ui, ctx);
+            });
+            ui.label(
+                egui::RichText::new(
+                    "System follows your desktop light/dark scheme and accent color.",
+                )
+                .small()
+                .color(self.applied_theme.muted_text),
+            );
+        });
+
+        ui.add_space(10.0);
 
         card.show(ui, |ui| {
             ui.strong("RAM Budget & State Database");
@@ -1008,11 +1023,25 @@ impl SyncBearGui {
         card.show(ui, |ui| {
             ui.strong("Desktop Integration");
             ui.add_space(4.0);
-            if ui
-                .checkbox(&mut self.cfg.minimize_to_tray, "Minimize to system tray on close")
-                .changed()
-            {
+            let tray_available = self.tray_handle.is_some();
+            let tray_resp = ui.add_enabled(
+                tray_available,
+                egui::Checkbox::new(
+                    &mut self.cfg.minimize_to_tray,
+                    "Close window to system tray (keep syncing in background)",
+                ),
+            );
+            if tray_resp.changed() {
                 self.save_config();
+            }
+            if !tray_available {
+                ui.label(
+                    egui::RichText::new(
+                        "No system tray in this desktop session, so closing the window quits SyncBear.",
+                    )
+                    .small()
+                    .color(self.applied_theme.muted_text),
+                );
             }
             if ui
                 .checkbox(
@@ -1037,7 +1066,7 @@ impl SyncBearGui {
                         match install_autostart_service(&exe) {
                             Ok(_) => {
                                 self.cfg.autostart_enabled = true;
-                                self.status_msg = "Autostart enabled".into();
+                                self.status_msg = "Autostart enabled (starts at next login)".into();
                             }
                             Err(e) => {
                                 self.cfg.autostart_enabled = false;
@@ -1057,7 +1086,7 @@ impl SyncBearGui {
                 }
                 ui.label(
                     egui::RichText::new(format!(
-                        "systemd unit installed: {}",
+                        "systemd unit installed: {} (starts at your next login)",
                         is_autostart_installed()
                     ))
                     .small()
@@ -2095,7 +2124,7 @@ impl eframe::App for SyncBearGui {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.cfg.minimize_to_tray && !self.quit_requested {
+            if self.cfg.minimize_to_tray && !self.quit_requested && self.tray_handle.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));

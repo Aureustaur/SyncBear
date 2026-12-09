@@ -914,12 +914,13 @@ pub fn install_autostart_service(exec_path: &Path) -> std::result::Result<PathBu
     let _ = std::process::Command::new("systemctl")
         .args(["--user", "daemon-reload"])
         .status();
+    // Enable only: a `start` here would launch a second instance next to the running app.
     let status = std::process::Command::new("systemctl")
-        .args(["--user", "enable", "--now", "syncbear.service"])
+        .args(["--user", "enable", "syncbear.service"])
         .status()
         .map_err(|e| e.to_string())?;
     if !status.success() {
-        return Err("systemctl --user enable --now syncbear.service returned non-zero".into());
+        return Err("systemctl --user enable syncbear.service returned non-zero".into());
     }
     Ok(unit_path)
 }
