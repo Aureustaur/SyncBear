@@ -1,6 +1,6 @@
 [package]
 name = "syncbear-gui"
-version = "0.1.1"
+version = "1.0.0"
 edition = "2024"
 
 [dependencies]
@@ -8,7 +8,7 @@ dirs = "7.0.0"
 eframe = "0.38.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 rfd = "0.18.0"
-syncbear-core = { version = "0.1.1", path = "../syncbear-core" }
+syncbear-core = { version = "1.0.0", path = "../syncbear-core" }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

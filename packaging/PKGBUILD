@@ -1,6 +1,6 @@
 # Maintainer: Aureus K'Tharr <space-bear-taur@proton.me>
 pkgname=syncbear
-pkgver=0.1.1
+pkgver=1.0.0
 pkgrel=1
 pkgdesc="RAM-capped multi-provider and local/NAS sync engine with CLI and egui desktop app"
 arch=('x86_64')

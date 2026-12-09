@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-09
+
+### Added
+
+- **Tray state icons:** the tray icon and title follow the sync state (idle, syncing, error) using `assets/sync.png` and `assets/Error.png`, and the header shows the same badge while syncing or after an error.
+- **Single-instance guard:** a second launch asks the open window to come to the front and exits, on a per-user Unix socket that is removed on a normal quit.
+- **Explicit XWayland opt-in:** new `use_xwayland_for_tray` setting (off by default, only with close-to-tray) so Close can hide on Wayland. Settings shows the running window backend.
+
+### Fixed
+
+- **Tray icon did not change:** Plasma prefers `IconName` over `IconPixmap`, so the fixed name kept the plain icon. The name is sent only for idle; state pictures are used otherwise.
+- **Close-to-tray was unreachable:** the Settings page now scrolls, the option is plainly labelled, and Close hides only when a tray and a backend that can hide are present.
+- **Autostart opened a second window:** the login unit is enabled without starting it immediately.
+
+### Changed
+
+- The theme picker moved from the header into a new Appearance card on the Settings page.
+
 ## [0.1.1] - 2026-12-09
 
 ### Security & Stability
