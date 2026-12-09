@@ -1,0 +1,815 @@
+use crate::providers::{build_driver, FileEntry, StorageDriver};
+use crate::{
+    conflict_path_for, delete_file_state, now_epoch_secs, open_state_db, upsert_synced_state,
+    BaselineState, BufferPool, RamBudget, SyncDirection, SyncPair, SyncReport,
+    load_pair_file_states,
+};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::task::JoinSet;
+use tracing::{debug, info, warn};
+
+#[derive(Debug, Clone)]
+enum EngineOp {
+    Upload {
+        rel_path: String,
+        src_entry: FileEntry,
+        dst_existing: Option<FileEntry>,
+    },
+    Download {
+        rel_path: String,
+        dst_entry: FileEntry,
+        src_existing: Option<FileEntry>,
+    },
+    ConflictCopyAndSync {
+        rel_path: String,
+        winner_is_src: bool,
+        src_entry: FileEntry,
+        dst_entry: FileEntry,
+        conflict_rel: String,
+    },
+    DeleteLocal {
+        rel_path: String,
+        existing: FileEntry,
+    },
+    DeleteRemote {
+        rel_path: String,
+        existing: FileEntry,
+    },
+    RefreshBaseline {
+        rel_path: String,
+        local_size: i64,
+        local_mtime: i64,
+        remote_size: i64,
+        remote_mtime_ms: i64,
+        remote_etag: Option<String>,
+    },
+    PruneBaseline {
+        rel_path: String,
+    },
+}
+
+enum ExecutedEngineOp {
+    Uploaded {
+        rel_path: String,
+        bytes: u64,
+        local_size: i64,
+        local_mtime: i64,
+        remote_size: i64,
+        remote_mtime_ms: i64,
+        remote_etag: Option<String>,
+    },
+    Downloaded {
+        rel_path: String,
+        bytes: u64,
+        local_size: i64,
+        local_mtime: i64,
+        remote_size: i64,
+        remote_mtime_ms: i64,
+        remote_etag: Option<String>,
+    },
+    ConflictResolved {
+        rel_path: String,
+        bytes: u64,
+        local_size: i64,
+        local_mtime: i64,
+        remote_size: i64,
+        remote_mtime_ms: i64,
+        remote_etag: Option<String>,
+    },
+    DeletedLocal {
+        rel_path: String,
+    },
+    DeletedRemote {
+        rel_path: String,
+    },
+}
+
+fn baseline_synced(b: &BaselineState) -> Option<&BaselineState> {
+    if b.status == "synced" && b.local_size.is_some() && b.remote_size.is_some() {
+        Some(b)
+    } else {
+        None
+    }
+}
+
+fn matches_src_baseline(src: &FileEntry, base: &BaselineState) -> bool {
+    base.local_size == Some(src.size)
+        && base
+            .local_mtime
+            .is_some_and(|mt| (mt - src.mtime_ms / 1000).abs() <= 2)
+}
+
+fn matches_dst_baseline(dst: &FileEntry, base: &BaselineState) -> bool {
+    if base.remote_size != Some(dst.size) {
+        return false;
+    }
+    if let (Some(b_etag), Some(d_etag)) = (&base.remote_etag, &dst.etag) {
+        if b_etag == d_etag {
+            return true;
+        }
+    }
+    base.remote_mtime_ms
+        .is_some_and(|ms| (ms / 1000 - dst.mtime_ms / 1000).abs() <= 2)
+}
+
+fn entries_identical(src: &FileEntry, dst: &FileEntry) -> bool {
+    src.size == dst.size && (src.mtime_ms / 1000 - dst.mtime_ms / 1000).abs() <= 2
+}
+
+/// Blocking entrypoint executing any `SyncPair` across any `StorageDriver` endpoints.
+pub fn run_sync_pair(
+    db_path: &Path,
+    pair: &SyncPair,
+    budget: &RamBudget,
+) -> Result<SyncReport, String> {
+    let pool = BufferPool::from_budget(budget)?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(budget.worker_threads)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+    rt.block_on(run_sync_pair_async(db_path, pair, &pool))
+}
+
+/// Async entrypoint executing any `SyncPair` bounded by `BufferPool`.
+pub async fn run_sync_pair_async(
+    db_path: &Path,
+    pair: &SyncPair,
+    pool: &BufferPool,
+) -> Result<SyncReport, String> {
+    let mut report = SyncReport {
+        pair_id: pair.id.clone(),
+        pair_name: pair.name.clone(),
+        ..Default::default()
+    };
+
+    if !pair.source.is_ready() || !pair.target.is_ready() {
+        let msg = format!(
+            "Endpoint not ready for pair [{}] (check path or NAS mount); paused safely without deleting files",
+            pair.name
+        );
+        warn!("{msg}");
+        report.paused_reason = Some(msg.clone());
+        report.warnings.push(msg);
+        return Ok(report);
+    }
+
+    let src_driver: Arc<Box<dyn StorageDriver>> = Arc::new(build_driver(&pair.source)?);
+    let dst_driver: Arc<Box<dyn StorageDriver>> = Arc::new(build_driver(&pair.target)?);
+
+    src_driver.check_ready().await?;
+    dst_driver.check_ready().await?;
+
+    let (src_vec, dst_vec) = futures_util::try_join!(
+        src_driver.list_files(&pair.ignore_patterns),
+        dst_driver.list_files(&pair.ignore_patterns)
+    )?;
+
+    let src_map: HashMap<String, FileEntry> = src_vec
+        .into_iter()
+        .map(|e| (e.rel_path.clone(), e))
+        .collect();
+    let dst_map: HashMap<String, FileEntry> = dst_vec
+        .into_iter()
+        .map(|e| (e.rel_path.clone(), e))
+        .collect();
+
+    let db_path_c = db_path.to_path_buf();
+    let pair_id_c = pair.id.clone();
+    let baselines = tokio::task::spawn_blocking(move || {
+        let conn = open_state_db(&db_path_c).map_err(|e| e.to_string())?;
+        load_pair_file_states(&conn, &pair_id_c).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("DB task panicked: {e}"))??;
+
+    let mut all_paths = BTreeSet::new();
+    all_paths.extend(src_map.keys().cloned());
+    all_paths.extend(dst_map.keys().cloned());
+    all_paths.extend(baselines.keys().cloned());
+
+    let now = now_epoch_secs();
+    let mut ops = Vec::new();
+
+    for rel in all_paths {
+        let src = src_map.get(&rel);
+        let dst = dst_map.get(&rel);
+        let base = baselines.get(&rel).and_then(baseline_synced);
+
+        match (src, dst, base) {
+            (Some(s), Some(d), b_opt) => {
+                if entries_identical(s, d) {
+                    report.skipped += 1;
+                    let needs_refresh = b_opt.is_none_or(|b| {
+                        !matches_src_baseline(s, b) || !matches_dst_baseline(d, b)
+                    });
+                    if needs_refresh {
+                        ops.push(EngineOp::RefreshBaseline {
+                            rel_path: rel,
+                            local_size: s.size,
+                            local_mtime: s.mtime_ms / 1000,
+                            remote_size: d.size,
+                            remote_mtime_ms: d.mtime_ms,
+                            remote_etag: d.etag.clone(),
+                        });
+                    }
+                    continue;
+                }
+
+                match (pair.direction, b_opt) {
+                    (SyncDirection::UploadOnly, _) => ops.push(EngineOp::Upload {
+                        rel_path: rel,
+                        src_entry: s.clone(),
+                        dst_existing: Some(d.clone()),
+                    }),
+                    (SyncDirection::DownloadOnly, Some(b)) => {
+                        let s_mod = !matches_src_baseline(s, b);
+                        let d_mod = !matches_dst_baseline(d, b);
+                        if d_mod && !s_mod {
+                            ops.push(EngineOp::Download {
+                                rel_path: rel,
+                                dst_entry: d.clone(),
+                                src_existing: Some(s.clone()),
+                            });
+                        } else if d_mod && s_mod {
+                            let conflict_rel =
+                                conflict_path_for(Path::new(&rel), now).to_string_lossy().into_owned();
+                            ops.push(EngineOp::ConflictCopyAndSync {
+                                rel_path: rel,
+                                winner_is_src: false,
+                                src_entry: s.clone(),
+                                dst_entry: d.clone(),
+                                conflict_rel,
+                            });
+                        } else {
+                            report.skipped += 1;
+                        }
+                    }
+                    (SyncDirection::DownloadOnly, None) => {
+                        let conflict_rel =
+                            conflict_path_for(Path::new(&rel), now).to_string_lossy().into_owned();
+                        ops.push(EngineOp::ConflictCopyAndSync {
+                            rel_path: rel,
+                            winner_is_src: false,
+                            src_entry: s.clone(),
+                            dst_entry: d.clone(),
+                            conflict_rel,
+                        });
+                    }
+                    (SyncDirection::Bidirectional, Some(b)) => {
+                        let s_mod = !matches_src_baseline(s, b);
+                        let d_mod = !matches_dst_baseline(d, b);
+                        match (s_mod, d_mod) {
+                            (true, false) => ops.push(EngineOp::Upload {
+                                rel_path: rel,
+                                src_entry: s.clone(),
+                                dst_existing: Some(d.clone()),
+                            }),
+                            (false, true) => ops.push(EngineOp::Download {
+                                rel_path: rel,
+                                dst_entry: d.clone(),
+                                src_existing: Some(s.clone()),
+                            }),
+                            (true, true) => {
+                                let conflict_rel = conflict_path_for(Path::new(&rel), now)
+                                    .to_string_lossy()
+                                    .into_owned();
+                                ops.push(EngineOp::ConflictCopyAndSync {
+                                    rel_path: rel,
+                                    winner_is_src: s.mtime_ms >= d.mtime_ms,
+                                    src_entry: s.clone(),
+                                    dst_entry: d.clone(),
+                                    conflict_rel,
+                                });
+                            }
+                            (false, false) => report.skipped += 1,
+                        }
+                    }
+                    (SyncDirection::Bidirectional, None) => {
+                        let conflict_rel = conflict_path_for(Path::new(&rel), now)
+                            .to_string_lossy()
+                            .into_owned();
+                        ops.push(EngineOp::ConflictCopyAndSync {
+                            rel_path: rel,
+                            winner_is_src: s.mtime_ms >= d.mtime_ms,
+                            src_entry: s.clone(),
+                            dst_entry: d.clone(),
+                            conflict_rel,
+                        });
+                    }
+                }
+            }
+            (Some(s), None, Some(b)) => {
+                let s_mod = !matches_src_baseline(s, b);
+                match pair.direction {
+                    SyncDirection::UploadOnly => ops.push(EngineOp::Upload {
+                        rel_path: rel,
+                        src_entry: s.clone(),
+                        dst_existing: None,
+                    }),
+                    SyncDirection::Bidirectional => {
+                        if s_mod {
+                            ops.push(EngineOp::Upload {
+                                rel_path: rel,
+                                src_entry: s.clone(),
+                                dst_existing: None,
+                            });
+                        } else {
+                            ops.push(EngineOp::DeleteLocal {
+                                rel_path: rel,
+                                existing: s.clone(),
+                            });
+                        }
+                    }
+                    SyncDirection::DownloadOnly => {
+                        if !s_mod {
+                            ops.push(EngineOp::DeleteLocal {
+                                rel_path: rel,
+                                existing: s.clone(),
+                            });
+                        } else {
+                            report.warnings.push(format!(
+                                "Skipped deleting locally modified file in DownloadOnly mode: {rel}"
+                            ));
+                            report.skipped += 1;
+                        }
+                    }
+                }
+            }
+            (Some(s), None, None) => match pair.direction {
+                SyncDirection::Bidirectional | SyncDirection::UploadOnly => {
+                    ops.push(EngineOp::Upload {
+                        rel_path: rel,
+                        src_entry: s.clone(),
+                        dst_existing: None,
+                    });
+                }
+                SyncDirection::DownloadOnly => report.skipped += 1,
+            },
+            (None, Some(d), Some(b)) => {
+                let d_mod = !matches_dst_baseline(d, b);
+                match pair.direction {
+                    SyncDirection::DownloadOnly => ops.push(EngineOp::Download {
+                        rel_path: rel,
+                        dst_entry: d.clone(),
+                        src_existing: None,
+                    }),
+                    SyncDirection::Bidirectional => {
+                        if d_mod {
+                            ops.push(EngineOp::Download {
+                                rel_path: rel,
+                                dst_entry: d.clone(),
+                                src_existing: None,
+                            });
+                        } else {
+                            ops.push(EngineOp::DeleteRemote {
+                                rel_path: rel,
+                                existing: d.clone(),
+                            });
+                        }
+                    }
+                    SyncDirection::UploadOnly => {
+                        if !d_mod {
+                            ops.push(EngineOp::DeleteRemote {
+                                rel_path: rel,
+                                existing: d.clone(),
+                            });
+                        } else {
+                            report.warnings.push(format!(
+                                "Skipped deleting target-modified file in UploadOnly mode: {rel}"
+                            ));
+                            report.skipped += 1;
+                        }
+                    }
+                }
+            }
+            (None, Some(d), None) => match pair.direction {
+                SyncDirection::Bidirectional | SyncDirection::DownloadOnly => {
+                    ops.push(EngineOp::Download {
+                        rel_path: rel,
+                        dst_entry: d.clone(),
+                        src_existing: None,
+                    });
+                }
+                SyncDirection::UploadOnly => report.skipped += 1,
+            },
+            (None, None, _) => {
+                if baselines.contains_key(&rel) {
+                    ops.push(EngineOp::PruneBaseline { rel_path: rel });
+                }
+            }
+        }
+    }
+
+    let mut metadata_ops = Vec::new();
+    let mut transfer_ops = Vec::new();
+    for op in ops {
+        match op {
+            EngineOp::RefreshBaseline { .. } | EngineOp::PruneBaseline { .. } => {
+                metadata_ops.push(op)
+            }
+            other => transfer_ops.push(other),
+        }
+    }
+
+    let executed = execute_transfer_ops(transfer_ops, src_driver, dst_driver, pool.clone()).await?;
+
+    let db_path_w = db_path.to_path_buf();
+    let pair_id_w = pair.id.clone();
+    let mut uploaded = 0usize;
+    let mut downloaded = 0usize;
+    let mut deleted_local = 0usize;
+    let mut deleted_remote = 0usize;
+    let mut conflicts = 0usize;
+    let mut bytes_transferred = 0u64;
+
+    for item in &executed {
+        match item {
+            ExecutedEngineOp::Uploaded { bytes, .. } => {
+                uploaded += 1;
+                bytes_transferred += *bytes;
+            }
+            ExecutedEngineOp::Downloaded { bytes, .. } => {
+                downloaded += 1;
+                bytes_transferred += *bytes;
+            }
+            ExecutedEngineOp::ConflictResolved { bytes, .. } => {
+                conflicts += 1;
+                bytes_transferred += *bytes;
+            }
+            ExecutedEngineOp::DeletedLocal { .. } => deleted_local += 1,
+            ExecutedEngineOp::DeletedRemote { .. } => deleted_remote += 1,
+        }
+    }
+
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let conn = open_state_db(&db_path_w).map_err(|e| e.to_string())?;
+        for op in metadata_ops {
+            match op {
+                EngineOp::RefreshBaseline {
+                    rel_path,
+                    local_size,
+                    local_mtime,
+                    remote_size,
+                    remote_mtime_ms,
+                    remote_etag,
+                } => {
+                    upsert_synced_state(
+                        &conn,
+                        &pair_id_w,
+                        &rel_path,
+                        local_size,
+                        local_mtime,
+                        remote_size,
+                        remote_mtime_ms,
+                        remote_etag.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                EngineOp::PruneBaseline { rel_path } => {
+                    delete_file_state(&conn, &pair_id_w, &rel_path).map_err(|e| e.to_string())?;
+                }
+                _ => {}
+            }
+        }
+        for item in executed {
+            match item {
+                ExecutedEngineOp::Uploaded {
+                    rel_path,
+                    local_size,
+                    local_mtime,
+                    remote_size,
+                    remote_mtime_ms,
+                    remote_etag,
+                    ..
+                }
+                | ExecutedEngineOp::Downloaded {
+                    rel_path,
+                    local_size,
+                    local_mtime,
+                    remote_size,
+                    remote_mtime_ms,
+                    remote_etag,
+                    ..
+                }
+                | ExecutedEngineOp::ConflictResolved {
+                    rel_path,
+                    local_size,
+                    local_mtime,
+                    remote_size,
+                    remote_mtime_ms,
+                    remote_etag,
+                    ..
+                } => {
+                    upsert_synced_state(
+                        &conn,
+                        &pair_id_w,
+                        &rel_path,
+                        local_size,
+                        local_mtime,
+                        remote_size,
+                        remote_mtime_ms,
+                        remote_etag.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                ExecutedEngineOp::DeletedLocal { rel_path }
+                | ExecutedEngineOp::DeletedRemote { rel_path } => {
+                    delete_file_state(&conn, &pair_id_w, &rel_path).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("DB write task panicked: {e}"))??;
+
+    report.uploaded = uploaded;
+    report.downloaded = downloaded;
+    report.deleted_local = deleted_local;
+    report.deleted_remote = deleted_remote;
+    report.conflicts = conflicts;
+    report.bytes_transferred = bytes_transferred;
+
+    info!(
+        pair = %pair.name,
+        uploaded = report.uploaded,
+        downloaded = report.downloaded,
+        deleted_local = report.deleted_local,
+        deleted_remote = report.deleted_remote,
+        conflicts = report.conflicts,
+        skipped = report.skipped,
+        "Unified sync run complete"
+    );
+
+    Ok(report)
+}
+
+async fn execute_transfer_ops(
+    ops: Vec<EngineOp>,
+    src_driver: Arc<Box<dyn StorageDriver>>,
+    dst_driver: Arc<Box<dyn StorageDriver>>,
+    pool: BufferPool,
+) -> Result<Vec<ExecutedEngineOp>, String> {
+    if ops.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut join_set: JoinSet<Result<ExecutedEngineOp, String>> = JoinSet::new();
+
+    for op in ops {
+        let s_drv = Arc::clone(&src_driver);
+        let d_drv = Arc::clone(&dst_driver);
+        let pool_c = pool.clone();
+
+        join_set.spawn(async move {
+            match op {
+                EngineOp::Upload {
+                    rel_path,
+                    src_entry,
+                    dst_existing,
+                } => {
+                    let (local_path, temp_stage) =
+                        materialize_from_driver(&**s_drv, &src_entry, &pool_c).await?;
+                    let upload_res = d_drv
+                        .upload_from_local(&rel_path, &local_path, dst_existing.as_ref(), &pool_c)
+                        .await;
+                    if let Some(tmp) = temp_stage {
+                        let _ = tokio::fs::remove_file(tmp).await;
+                    }
+                    let remote_after = upload_res?;
+                    debug!(rel = %rel_path, size = src_entry.size, "Uploaded file");
+                    Ok(ExecutedEngineOp::Uploaded {
+                        rel_path,
+                        bytes: src_entry.size.max(0) as u64,
+                        local_size: src_entry.size,
+                        local_mtime: src_entry.mtime_ms / 1000,
+                        remote_size: remote_after.size,
+                        remote_mtime_ms: remote_after.mtime_ms,
+                        remote_etag: remote_after.etag,
+                    })
+                }
+                EngineOp::Download {
+                    rel_path,
+                    dst_entry,
+                    src_existing,
+                } => {
+                    let (bytes, local_size, local_mtime) =
+                        transfer_to_driver(&**s_drv, &**d_drv, &rel_path, &dst_entry, src_existing.as_ref(), &pool_c)
+                            .await?;
+                    debug!(rel = %rel_path, bytes, "Downloaded file");
+                    Ok(ExecutedEngineOp::Downloaded {
+                        rel_path,
+                        bytes,
+                        local_size,
+                        local_mtime,
+                        remote_size: dst_entry.size,
+                        remote_mtime_ms: dst_entry.mtime_ms,
+                        remote_etag: dst_entry.etag,
+                    })
+                }
+                EngineOp::ConflictCopyAndSync {
+                    rel_path,
+                    winner_is_src,
+                    src_entry,
+                    dst_entry,
+                    conflict_rel,
+                } => {
+                    let mut total_bytes = 0u64;
+                    let (local_size, local_mtime, remote_size, remote_mtime_ms, remote_etag) =
+                        if winner_is_src {
+                            // Save remote version to conflict path on source, then upload source -> target.
+                            let (b1, _, _) = transfer_to_driver(
+                                &**s_drv,
+                                &**d_drv,
+                                &conflict_rel,
+                                &dst_entry,
+                                None,
+                                &pool_c,
+                            )
+                            .await?;
+                            total_bytes += b1;
+
+                            let (local_path, temp_stage) =
+                                materialize_from_driver(&**s_drv, &src_entry, &pool_c).await?;
+                            let up_res = d_drv
+                                .upload_from_local(&rel_path, &local_path, Some(&dst_entry), &pool_c)
+                                .await;
+                            if let Some(tmp) = temp_stage {
+                                let _ = tokio::fs::remove_file(tmp).await;
+                            }
+                            let remote_after = up_res?;
+                            total_bytes += src_entry.size.max(0) as u64;
+                            (
+                                src_entry.size,
+                                src_entry.mtime_ms / 1000,
+                                remote_after.size,
+                                remote_after.mtime_ms,
+                                remote_after.etag,
+                            )
+                        } else {
+                            // Save source version to conflict path on source, then download target -> source.
+                            let (src_local_path, temp_stage) =
+                                materialize_from_driver(&**s_drv, &src_entry, &pool_c).await?;
+                            let c_res = s_drv
+                                .upload_from_local(&conflict_rel, &src_local_path, None, &pool_c)
+                                .await;
+                            if let Some(tmp) = temp_stage {
+                                let _ = tokio::fs::remove_file(tmp).await;
+                            }
+                            c_res?;
+                            total_bytes += src_entry.size.max(0) as u64;
+
+                            let (b2, ls, lm) = transfer_to_driver(
+                                &**s_drv,
+                                &**d_drv,
+                                &rel_path,
+                                &dst_entry,
+                                Some(&src_entry),
+                                &pool_c,
+                            )
+                            .await?;
+                            total_bytes += b2;
+                            (ls, lm, dst_entry.size, dst_entry.mtime_ms, dst_entry.etag)
+                        };
+                    warn!(rel = %rel_path, conflict = %conflict_rel, "Resolved sync conflict");
+                    Ok(ExecutedEngineOp::ConflictResolved {
+                        rel_path,
+                        bytes: total_bytes,
+                        local_size,
+                        local_mtime,
+                        remote_size,
+                        remote_mtime_ms,
+                        remote_etag,
+                    })
+                }
+                EngineOp::DeleteLocal { rel_path, existing } => {
+                    s_drv.delete_file(&rel_path, Some(&existing)).await?;
+                    Ok(ExecutedEngineOp::DeletedLocal { rel_path })
+                }
+                EngineOp::DeleteRemote { rel_path, existing } => {
+                    d_drv.delete_file(&rel_path, Some(&existing)).await?;
+                    Ok(ExecutedEngineOp::DeletedRemote { rel_path })
+                }
+                EngineOp::RefreshBaseline { .. } | EngineOp::PruneBaseline { .. } => {
+                    unreachable!("metadata ops filtered out")
+                }
+            }
+        });
+    }
+
+    let mut out = Vec::with_capacity(join_set.len());
+    while let Some(res) = join_set.join_next().await {
+        out.push(res.map_err(|e| format!("sync worker panicked: {e}"))??);
+    }
+    Ok(out)
+}
+
+async fn materialize_from_driver(
+    driver: &dyn StorageDriver,
+    entry: &FileEntry,
+    pool: &BufferPool,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    if let Some(root) = driver.local_root() {
+        return Ok((root.join(&entry.rel_path), None));
+    }
+    let stage = std::env::temp_dir().join(format!(
+        "syncbear-stage-{}-{}.bin",
+        std::process::id(),
+        now_epoch_secs()
+    ));
+    driver.download_to_local(entry, &stage, pool).await?;
+    Ok((stage.clone(), Some(stage)))
+}
+
+async fn transfer_to_driver(
+    dst_local_driver: &dyn StorageDriver,
+    src_remote_driver: &dyn StorageDriver,
+    rel_path: &str,
+    src_entry: &FileEntry,
+    dst_existing: Option<&FileEntry>,
+    pool: &BufferPool,
+) -> Result<(u64, i64, i64), String> {
+    if let Some(root) = dst_local_driver.local_root() {
+        let local_dst = root.join(rel_path);
+        let bytes = src_remote_driver
+            .download_to_local(src_entry, &local_dst, pool)
+            .await?;
+        let meta = tokio::fs::metadata(&local_dst)
+            .await
+            .map_err(|e| format!("stat {}: {e}", local_dst.display()))?;
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        return Ok((bytes, meta.len() as i64, mtime_secs));
+    }
+
+    let stage = std::env::temp_dir().join(format!(
+        "syncbear-stage-{}-{}.bin",
+        std::process::id(),
+        now_epoch_secs()
+    ));
+    let bytes = src_remote_driver
+        .download_to_local(src_entry, &stage, pool)
+        .await?;
+    let up_res = dst_local_driver
+        .upload_from_local(rel_path, &stage, dst_existing, pool)
+        .await;
+    let _ = tokio::fs::remove_file(&stage).await;
+    let after = up_res?;
+    Ok((bytes, after.size, after.mtime_ms / 1000))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Endpoint;
+
+    #[test]
+    fn test_unified_engine_local_and_dropbox_stub() {
+        let root = std::env::temp_dir().join(format!("syncbear-engine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let db = root.join("state.db");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("doc.txt"), b"unified engine").unwrap();
+
+        let pair = SyncPair {
+            id: "uni-1".into(),
+            name: "Unified Local".into(),
+            enabled: true,
+            direction: SyncDirection::Bidirectional,
+            source: Endpoint::Local { path: src.clone() },
+            target: Endpoint::Local { path: dst.clone() },
+            db_path_override: None,
+            ignore_patterns: vec![],
+        };
+        let r = run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
+        assert_eq!(r.uploaded, 1);
+        assert_eq!(std::fs::read(dst.join("doc.txt")).unwrap(), b"unified engine");
+
+        let dbx_pair = SyncPair {
+            id: "dbx-1".into(),
+            name: "Dropbox Option".into(),
+            enabled: true,
+            direction: SyncDirection::Bidirectional,
+            source: Endpoint::Local { path: src },
+            target: Endpoint::Dropbox {
+                root_path: "/SyncBear".into(),
+                account_label: None,
+            },
+            db_path_override: None,
+            ignore_patterns: vec![],
+        };
+        let err = run_sync_pair(&db, &dbx_pair, &RamBudget::default()).unwrap_err();
+        assert!(err.contains("Dropbox driver not yet configured"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

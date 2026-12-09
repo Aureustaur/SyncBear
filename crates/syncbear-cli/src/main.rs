@@ -3,8 +3,8 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use syncbear_core::{
     credentials, expand_tilde, install_autostart_service, is_autostart_installed, open_state_db,
-    remove_autostart_service, run_local_or_nas_pair_with_budget, systemd_unit_path, AppConfig,
-    Endpoint, RamBudget, SyncDirection, SyncPair, SyncReport,
+    remove_autostart_service, run_sync_pair, systemd_unit_path, AppConfig, Endpoint, RamBudget,
+    SyncDirection, SyncPair, SyncReport,
 };
 
 #[derive(Parser)]
@@ -271,15 +271,7 @@ fn main() {
                 let mut had_error = false;
                 for pair in targets {
                     let db_path = pair.db_path_override.as_deref().unwrap_or(&cfg.db_path);
-                    let conn = match open_state_db(db_path) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            eprintln!("[{}] failed to open DB {}: {e}", pair.name, db_path.display());
-                            had_error = true;
-                            continue;
-                        }
-                    };
-                    match run_local_or_nas_pair_with_budget(&conn, pair, &budget) {
+                    match run_sync_pair(db_path, pair, &budget) {
                         Ok(report) => print_report(&report),
                         Err(e) => {
                             eprintln!("[{}] sync failed: {e}", pair.name);

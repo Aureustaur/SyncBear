@@ -1,0 +1,778 @@
+use crate::credentials::get_gdrive_token;
+use crate::providers::{FileEntry, StorageDriver};
+use crate::timeparse::parse_rfc3339_to_epoch_ms;
+use crate::{build_http_client, matches_ignore, temp_path_for, BufferPool};
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures_util::StreamExt;
+use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION};
+use reqwest::{Client, Method, StatusCode};
+use serde::Deserialize;
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Mutex;
+use url::Url;
+
+const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
+const DRIVE_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3";
+const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+const GOOGLE_APPS_PREFIX: &str = "application/vnd.google-apps.";
+const GDRIVE_CHUNK_ALIGN: usize = 256 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveFilesListResponse {
+    next_page_token: Option<String>,
+    #[serde(default)]
+    files: Vec<DriveFileMetadata>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveFileMetadata {
+    id: String,
+    name: String,
+    mime_type: Option<String>,
+    size: Option<String>,
+    modified_time: Option<String>,
+    md5_checksum: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DriveAboutResponse {
+    user: Option<DriveUser>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveUser {
+    display_name: Option<String>,
+    email_address: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthTokenResponse {
+    access_token: String,
+}
+
+#[derive(Clone)]
+pub struct GoogleDriveDriver {
+    http: Client,
+    folder_id: Option<String>,
+    remote_path: String,
+    account_label: Option<String>,
+    cached_token: Arc<Mutex<Option<String>>>,
+    folder_cache: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl GoogleDriveDriver {
+    pub fn new(
+        folder_id: Option<String>,
+        remote_path: String,
+        account_label: Option<String>,
+    ) -> Result<Self, String> {
+        let http = build_http_client()?;
+        Ok(Self {
+            http,
+            folder_id: folder_id.filter(|s| !s.trim().is_empty()),
+            remote_path: normalize_path(&remote_path),
+            account_label,
+            cached_token: Arc::new(Mutex::new(None)),
+            folder_cache: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    async fn bearer_token(&self) -> Result<String, String> {
+        {
+            let guard = self.cached_token.lock().await;
+            if let Some(tok) = guard.as_ref() {
+                return Ok(tok.clone());
+            }
+        }
+        if let Ok(tok) = get_gdrive_token(self.account_label.as_deref()) {
+            *self.cached_token.lock().await = Some(tok.clone());
+            return Ok(tok);
+        }
+        if let Some(refreshed) = self.try_refresh_oauth_token().await? {
+            *self.cached_token.lock().await = Some(refreshed.clone());
+            return Ok(refreshed);
+        }
+        Err(
+            "No Google Drive token found (set SYNCBEAR_GDRIVE_TOKEN or store in Secret Service)"
+                .into(),
+        )
+    }
+
+    async fn try_refresh_oauth_token(&self) -> Result<Option<String>, String> {
+        let Ok(refresh_token) = std::env::var("SYNCBEAR_GDRIVE_REFRESH_TOKEN") else {
+            return Ok(None);
+        };
+        let Ok(client_id) = std::env::var("SYNCBEAR_GDRIVE_CLIENT_ID") else {
+            return Ok(None);
+        };
+        let Ok(client_secret) = std::env::var("SYNCBEAR_GDRIVE_CLIENT_SECRET") else {
+            return Ok(None);
+        };
+        if refresh_token.is_empty() || client_id.is_empty() || client_secret.is_empty() {
+            return Ok(None);
+        }
+        let form_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("client_id", &client_id)
+            .append_pair("client_secret", &client_secret)
+            .append_pair("refresh_token", &refresh_token)
+            .append_pair("grant_type", "refresh_token")
+            .finish();
+        let resp = self
+            .http
+            .post("https://oauth2.googleapis.com/token")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(form_body)
+            .send()
+            .await
+            .map_err(|e| format!("Google OAuth token refresh failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Google OAuth token refresh returned HTTP {}",
+                resp.status()
+            ));
+        }
+        let parsed: OAuthTokenResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("Invalid OAuth token response: {e}"))?;
+        Ok(Some(parsed.access_token))
+    }
+
+    async fn send_with_backoff<F>(&self, mut build_req: F) -> Result<reqwest::Response, String>
+    where
+        F: FnMut(&str) -> reqwest::RequestBuilder,
+    {
+        let token = self.bearer_token().await?;
+        let mut delay_secs = 1u64;
+        for attempt in 0..5 {
+            let resp = build_req(&token)
+                .send()
+                .await
+                .map_err(|e| format!("Google Drive HTTP request failed: {e}"))?;
+            let status = resp.status();
+            if status == StatusCode::TOO_MANY_REQUESTS
+                || status == StatusCode::FORBIDDEN
+                || status.is_server_error()
+            {
+                if attempt < 4 {
+                    let body_preview = resp.text().await.unwrap_or_default();
+                    let is_rate_limit = status == StatusCode::TOO_MANY_REQUESTS
+                        || status.is_server_error()
+                        || body_preview.contains("rateLimitExceeded")
+                        || body_preview.contains("userRateLimitExceeded")
+                        || body_preview.contains("quotaExceeded");
+                    if is_rate_limit {
+                        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                        delay_secs = (delay_secs * 2).min(16);
+                        continue;
+                    }
+                    return Err(format!(
+                        "Google Drive returned HTTP {status}: {body_preview}"
+                    ));
+                }
+            }
+            return Ok(resp);
+        }
+        Err("Google Drive request failed after retries".into())
+    }
+
+    async fn resolve_root_folder_id(&self, create_if_missing: bool) -> Result<String, String> {
+        if let Some(id) = &self.folder_id {
+            return Ok(id.clone());
+        }
+        if self.remote_path.is_empty() {
+            return Ok("root".to_string());
+        }
+        self.ensure_folder_chain("root", &self.remote_path, create_if_missing)
+            .await
+            .and_then(|opt| {
+                opt.ok_or_else(|| format!("Google Drive folder '/{}' not found", self.remote_path))
+            })
+    }
+
+    async fn ensure_folder_chain(
+        &self,
+        start_parent_id: &str,
+        rel_dir: &str,
+        create_if_missing: bool,
+    ) -> Result<Option<String>, String> {
+        let mut cur_id = start_parent_id.to_string();
+        let mut acc_key = start_parent_id.to_string();
+        for seg in rel_dir.split('/').filter(|s| !s.is_empty()) {
+            acc_key.push('/');
+            acc_key.push_str(seg);
+            if let Some(cached) = self.folder_cache.lock().await.get(&acc_key).cloned() {
+                cur_id = cached;
+                continue;
+            }
+            let found = self.find_child_folder(&cur_id, seg).await?;
+            let next_id = match found {
+                Some(id) => id,
+                None if create_if_missing => self.create_folder(&cur_id, seg).await?,
+                None => return Ok(None),
+            };
+            self.folder_cache
+                .lock()
+                .await
+                .insert(acc_key.clone(), next_id.clone());
+            cur_id = next_id;
+        }
+        Ok(Some(cur_id))
+    }
+
+    async fn find_child_folder(
+        &self,
+        parent_id: &str,
+        name: &str,
+    ) -> Result<Option<String>, String> {
+        let escaped_name = escape_drive_query(name);
+        let q = format!(
+            "'{parent_id}' in parents and name = '{escaped_name}' and mimeType = '{FOLDER_MIME}' and trashed = false"
+        );
+        let url = Url::parse_with_params(
+            &format!("{DRIVE_API_BASE}/files"),
+            &[
+                ("q", q.as_str()),
+                ("pageSize", "10"),
+                ("fields", "files(id,name)"),
+                ("supportsAllDrives", "true"),
+                ("includeItemsFromAllDrives", "true"),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let resp = self
+            .send_with_backoff(|tok| {
+                self.http
+                    .get(url.as_str())
+                    .header(AUTHORIZATION, format!("Bearer {tok}"))
+            })
+            .await?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Google Drive folder lookup returned HTTP {}",
+                resp.status()
+            ));
+        }
+        let parsed: DriveFilesListResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("Google Drive JSON parse error: {e}"))?;
+        Ok(parsed.files.into_iter().next().map(|f| f.id))
+    }
+
+    async fn create_folder(&self, parent_id: &str, name: &str) -> Result<String, String> {
+        let url = format!("{DRIVE_API_BASE}/files?supportsAllDrives=true");
+        let payload = serde_json::json!({
+            "name": name,
+            "mimeType": FOLDER_MIME,
+            "parents": [parent_id],
+        });
+        let resp = self
+            .send_with_backoff(|tok| {
+                self.http
+                    .post(&url)
+                    .header(AUTHORIZATION, format!("Bearer {tok}"))
+                    .json(&payload)
+            })
+            .await?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Google Drive create folder returned HTTP {}",
+                resp.status()
+            ));
+        }
+        let created: DriveFileMetadata = resp
+            .json()
+            .await
+            .map_err(|e| format!("Google Drive create folder JSON error: {e}"))?;
+        Ok(created.id)
+    }
+
+    async fn list_folder_page(
+        &self,
+        folder_id: &str,
+        page_token: Option<&str>,
+    ) -> Result<DriveFilesListResponse, String> {
+        let q = format!("'{folder_id}' in parents and trashed = false");
+        let mut params = vec![
+            ("q", q.as_str()),
+            ("pageSize", "500"),
+            (
+                "fields",
+                "nextPageToken,files(id,name,mimeType,size,modifiedTime,md5Checksum,parents)",
+            ),
+            ("supportsAllDrives", "true"),
+            ("includeItemsFromAllDrives", "true"),
+        ];
+        if let Some(pt) = page_token {
+            params.push(("pageToken", pt));
+        }
+        let url = Url::parse_with_params(&format!("{DRIVE_API_BASE}/files"), &params)
+            .map_err(|e| e.to_string())?;
+        let resp = self
+            .send_with_backoff(|tok| {
+                self.http
+                    .get(url.as_str())
+                    .header(AUTHORIZATION, format!("Bearer {tok}"))
+            })
+            .await?;
+        if !resp.status().is_success() {
+            return Err(format!("Google Drive list returned HTTP {}", resp.status()));
+        }
+        resp.json::<DriveFilesListResponse>()
+            .await
+            .map_err(|e| format!("Google Drive list parse error: {e}"))
+    }
+}
+
+#[async_trait]
+impl StorageDriver for GoogleDriveDriver {
+    fn kind_name(&self) -> &'static str {
+        "google_drive"
+    }
+
+    async fn check_ready(&self) -> Result<(), String> {
+        let _ = self.bearer_token().await?;
+        Ok(())
+    }
+
+    async fn test_connection(&self) -> Result<String, String> {
+        let url = Url::parse_with_params(
+            &format!("{DRIVE_API_BASE}/about"),
+            &[("fields", "user(displayName,emailAddress)")],
+        )
+        .map_err(|e| e.to_string())?;
+        let resp = self
+            .send_with_backoff(|tok| {
+                self.http
+                    .get(url.as_str())
+                    .header(AUTHORIZATION, format!("Bearer {tok}"))
+            })
+            .await?;
+        if !resp.status().is_success() {
+            return Err(format!("Google Drive about returned HTTP {}", resp.status()));
+        }
+        let about: DriveAboutResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("Google Drive about JSON error: {e}"))?;
+        let user_desc = about
+            .user
+            .and_then(|u| u.email_address.or(u.display_name))
+            .unwrap_or_else(|| "authenticated user".into());
+        Ok(format!("Connected to Google Drive ({user_desc})"))
+    }
+
+    async fn list_files(&self, ignores: &[String]) -> Result<Vec<FileEntry>, String> {
+        let root_id = if let Some(id) = &self.folder_id {
+            id.clone()
+        } else if self.remote_path.is_empty() {
+            "root".to_string()
+        } else {
+            match self.ensure_folder_chain("root", &self.remote_path, false).await? {
+                Some(id) => id,
+                None => return Ok(Vec::new()),
+            }
+        };
+
+        let mut files_out = Vec::new();
+        let mut queue = VecDeque::new();
+        queue.push_back((root_id, String::new()));
+
+        while let Some((folder_id, prefix)) = queue.pop_front() {
+            let mut page_token: Option<String> = None;
+            loop {
+                let page = self
+                    .list_folder_page(&folder_id, page_token.as_deref())
+                    .await?;
+                for item in page.files {
+                    let rel = if prefix.is_empty() {
+                        item.name.clone()
+                    } else {
+                        format!("{prefix}/{}", item.name)
+                    };
+                    if matches_ignore(&rel, ignores) {
+                        continue;
+                    }
+                    let mime = item.mime_type.as_deref().unwrap_or("");
+                    if mime == FOLDER_MIME {
+                        queue.push_back((item.id, rel));
+                    } else if mime.starts_with(GOOGLE_APPS_PREFIX) {
+                        // Skip native Google Workspace virtual documents (no raw byte payload).
+                        continue;
+                    } else {
+                        let size = item
+                            .size
+                            .as_deref()
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(0);
+                        let mtime_ms = item
+                            .modified_time
+                            .as_deref()
+                            .and_then(parse_rfc3339_to_epoch_ms)
+                            .unwrap_or(0);
+                        files_out.push(FileEntry {
+                            rel_path: rel,
+                            size,
+                            mtime_ms,
+                            etag: item.md5_checksum,
+                            remote_id: Some(item.id),
+                        });
+                    }
+                }
+                match page.next_page_token {
+                    Some(tok) if !tok.is_empty() => page_token = Some(tok),
+                    _ => break,
+                }
+            }
+        }
+
+        Ok(files_out)
+    }
+
+    async fn download_to_local(
+        &self,
+        entry: &FileEntry,
+        local_dst: &Path,
+        pool: &BufferPool,
+    ) -> Result<u64, String> {
+        let file_id = entry
+            .remote_id
+            .as_deref()
+            .ok_or_else(|| format!("missing Google Drive file ID for {}", entry.rel_path))?;
+        let _transfer_permit = pool
+            .acquire_transfer()
+            .await
+            .map_err(|e| format!("transfer semaphore closed: {e}"))?;
+
+        if let Some(parent) = local_dst.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+
+        let url = format!("{DRIVE_API_BASE}/files/{file_id}?alt=media&supportsAllDrives=true");
+        let resp = self
+            .send_with_backoff(|tok| {
+                self.http
+                    .get(&url)
+                    .header(AUTHORIZATION, format!("Bearer {tok}"))
+            })
+            .await?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Google Drive download {} returned HTTP {}",
+                entry.rel_path,
+                resp.status()
+            ));
+        }
+
+        let tmp_path = temp_path_for(local_dst);
+        let mut writer = tokio::fs::File::create(&tmp_path)
+            .await
+            .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+        let mut total = 0u64;
+        let mut stream = resp.bytes_stream();
+
+        while let Some(chunk_res) = stream.next().await {
+            let _chunk_permit = pool
+                .acquire_chunk()
+                .await
+                .map_err(|e| format!("chunk semaphore closed: {e}"))?;
+            let chunk = match chunk_res {
+                Ok(b) => b,
+                Err(e) => {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(format!("stream read {}: {e}", entry.rel_path));
+                }
+            };
+            if let Err(e) = writer.write_all(&chunk).await {
+                drop(writer);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(format!("write {}: {e}", tmp_path.display()));
+            }
+            total += chunk.len() as u64;
+        }
+
+        if let Err(e) = writer.flush().await {
+            drop(writer);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(format!("flush {}: {e}", tmp_path.display()));
+        }
+
+        if entry.mtime_ms > 0 {
+            let std_file = writer.into_std().await;
+            let _ = std_file.set_modified(UNIX_EPOCH + Duration::from_millis(entry.mtime_ms as u64));
+        } else {
+            drop(writer);
+        }
+
+        if let Err(e) = tokio::fs::rename(&tmp_path, local_dst).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(format!(
+                "rename {} -> {}: {e}",
+                tmp_path.display(),
+                local_dst.display()
+            ));
+        }
+        Ok(total)
+    }
+
+    async fn upload_from_local(
+        &self,
+        rel_path: &str,
+        local_src: &Path,
+        existing: Option<&FileEntry>,
+        pool: &BufferPool,
+    ) -> Result<FileEntry, String> {
+        let _transfer_permit = pool
+            .acquire_transfer()
+            .await
+            .map_err(|e| format!("transfer semaphore closed: {e}"))?;
+
+        let root_id = self.resolve_root_folder_id(true).await?;
+        let clean_rel = normalize_path(rel_path);
+        let (parent_rel, file_name) = match clean_rel.rsplit_once('/') {
+            Some((p, f)) => (p, f),
+            None => ("", clean_rel.as_str()),
+        };
+        let parent_id = if parent_rel.is_empty() {
+            root_id
+        } else {
+            self.ensure_folder_chain(&root_id, parent_rel, true)
+                .await?
+                .ok_or_else(|| format!("failed creating Google Drive folder {parent_rel}"))?
+        };
+
+        let meta = tokio::fs::metadata(local_src)
+            .await
+            .map_err(|e| format!("stat {}: {e}", local_src.display()))?;
+        let total_size = meta.len();
+
+        let (method, init_url, body_json) = if let Some(id) = existing.and_then(|e| e.remote_id.as_deref()) {
+            (
+                Method::PATCH,
+                format!("{DRIVE_UPLOAD_BASE}/files/{id}?uploadType=resumable&supportsAllDrives=true&fields=id,name,size,modifiedTime,md5Checksum"),
+                serde_json::json!({ "name": file_name }),
+            )
+        } else {
+            (
+                Method::POST,
+                format!("{DRIVE_UPLOAD_BASE}/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,size,modifiedTime,md5Checksum"),
+                serde_json::json!({ "name": file_name, "parents": [parent_id] }),
+            )
+        };
+
+        let init_resp = self
+            .send_with_backoff(|tok| {
+                self.http
+                    .request(method.clone(), &init_url)
+                    .header(AUTHORIZATION, format!("Bearer {tok}"))
+                    .header(CONTENT_TYPE, "application/json; charset=UTF-8")
+                    .header("X-Upload-Content-Length", total_size.to_string())
+                    .json(&body_json)
+            })
+            .await?;
+
+        if !init_resp.status().is_success() {
+            return Err(format!(
+                "Google Drive resumable init returned HTTP {}",
+                init_resp.status()
+            ));
+        }
+
+        let session_uri = init_resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| "Google Drive resumable init missing Location header".to_string())?
+            .to_string();
+
+        let final_meta: DriveFileMetadata = if total_size == 0 {
+            let resp = self
+                .send_with_backoff(|tok| {
+                    self.http
+                        .put(&session_uri)
+                        .header(AUTHORIZATION, format!("Bearer {tok}"))
+                        .header(CONTENT_LENGTH, "0")
+                })
+                .await?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "Google Drive empty upload returned HTTP {}",
+                    resp.status()
+                ));
+            }
+            resp.json()
+                .await
+                .map_err(|e| format!("Google Drive upload response JSON error: {e}"))?
+        } else {
+            let chunk_cap = align_gdrive_chunk_size(pool.chunk_size());
+            let mut file = tokio::fs::File::open(local_src)
+                .await
+                .map_err(|e| format!("open {}: {e}", local_src.display()))?;
+            let mut offset: u64 = 0;
+            let mut finished_meta: Option<DriveFileMetadata> = None;
+
+            while offset < total_size {
+                let _chunk_permit = pool
+                    .acquire_chunk()
+                    .await
+                    .map_err(|e| format!("chunk semaphore closed: {e}"))?;
+                let mut buf = vec![0u8; chunk_cap];
+                let mut filled = 0usize;
+                while filled < chunk_cap {
+                    let n = file
+                        .read(&mut buf[filled..])
+                        .await
+                        .map_err(|e| format!("read {}: {e}", local_src.display()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                if filled == 0 {
+                    break;
+                }
+                buf.truncate(filled);
+                let end = offset + filled as u64 - 1;
+                let range_hdr = format!("bytes {offset}-{end}/{total_size}");
+                let chunk_bytes = Bytes::from(buf);
+
+                let resp = self
+                    .send_with_backoff(|tok| {
+                        self.http
+                            .put(&session_uri)
+                            .header(AUTHORIZATION, format!("Bearer {tok}"))
+                            .header(CONTENT_LENGTH, filled)
+                            .header(CONTENT_RANGE, &range_hdr)
+                            .body(chunk_bytes.clone())
+                    })
+                    .await?;
+
+                let status = resp.status();
+                if status.as_u16() == 308 {
+                    offset += filled as u64;
+                    continue;
+                }
+                if status.is_success() {
+                    finished_meta = Some(
+                        resp.json::<DriveFileMetadata>()
+                            .await
+                            .map_err(|e| format!("Google Drive upload response JSON error: {e}"))?,
+                    );
+                    break;
+                }
+                return Err(format!(
+                    "Google Drive chunk upload returned HTTP {status}"
+                ));
+            }
+
+            finished_meta.ok_or_else(|| {
+                format!("Google Drive upload incomplete for {}", clean_rel)
+            })?
+        };
+
+        Ok(FileEntry {
+            rel_path: clean_rel,
+            size: final_meta
+                .size
+                .as_deref()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(total_size as i64),
+            mtime_ms: final_meta
+                .modified_time
+                .as_deref()
+                .and_then(parse_rfc3339_to_epoch_ms)
+                .unwrap_or(0),
+            etag: final_meta.md5_checksum,
+            remote_id: Some(final_meta.id),
+        })
+    }
+
+    async fn delete_file(&self, rel_path: &str, existing: Option<&FileEntry>) -> Result<(), String> {
+        let Some(file_id) = existing.and_then(|e| e.remote_id.as_deref()) else {
+            return Err(format!(
+                "cannot delete Google Drive file '{rel_path}' without remote file ID"
+            ));
+        };
+        let url = format!("{DRIVE_API_BASE}/files/{file_id}?supportsAllDrives=true");
+        let resp = self
+            .send_with_backoff(|tok| {
+                self.http
+                    .delete(&url)
+                    .header(AUTHORIZATION, format!("Bearer {tok}"))
+            })
+            .await?;
+        let status = resp.status();
+        if status.is_success() || status == StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!(
+                "Google Drive delete {rel_path} returned HTTP {status}"
+            ))
+        }
+    }
+}
+
+/// Google Drive resumable upload chunks must be multiples of 256 KiB.
+pub fn align_gdrive_chunk_size(pool_chunk_bytes: usize) -> usize {
+    let aligned = (pool_chunk_bytes / GDRIVE_CHUNK_ALIGN) * GDRIVE_CHUNK_ALIGN;
+    aligned.max(GDRIVE_CHUNK_ALIGN)
+}
+
+pub fn escape_drive_query(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn normalize_path(raw: &str) -> String {
+    raw.split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gdrive_chunk_alignment_and_query_escape() {
+        assert_eq!(align_gdrive_chunk_size(64 * 1024), 256 * 1024);
+        assert_eq!(align_gdrive_chunk_size(300 * 1024), 256 * 1024);
+        assert_eq!(align_gdrive_chunk_size(1024 * 1024), 1024 * 1024);
+        assert_eq!(escape_drive_query("John's \\Docs"), "John\\'s \\\\Docs");
+    }
+
+    #[test]
+    fn test_gdrive_list_json_parsing() {
+        let json = r#"{
+            "nextPageToken": "page2",
+            "files": [
+                {
+                    "id": "abc123",
+                    "name": "notes.md",
+                    "mimeType": "text/markdown",
+                    "size": "512",
+                    "modifiedTime": "2023-11-14T22:13:20Z",
+                    "md5Checksum": "deadbeef"
+                }
+            ]
+        }"#;
+        let parsed: DriveFilesListResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.next_page_token.as_deref(), Some("page2"));
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].id, "abc123");
+        assert_eq!(parsed.files[0].size.as_deref(), Some("512"));
+    }
+}

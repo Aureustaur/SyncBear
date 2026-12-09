@@ -4020,6 +4020,7 @@ dependencies = [
 name = "syncbear-core"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "dirs",
  "futures-util",
