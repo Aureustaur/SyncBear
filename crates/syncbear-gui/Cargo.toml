@@ -1,0 +1,8 @@
+[package]
+name = "syncbear-gui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.38.0"
+syncbear-core = { version = "0.1.0", path = "../syncbear-core" }

@@ -1,0 +1,9 @@
+/target
+RoadMap/
+Roadmap/
+roadmap/
+*.syncbear-tmp
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
