@@ -1,3 +1,4 @@
+use crate::assets::load_tray_icon;
 use eframe::egui;
 use ksni::blocking::{Handle, TrayMethods};
 use std::sync::mpsc::Sender;
@@ -37,7 +38,11 @@ impl ksni::Tray for SyncBearTray {
     }
 
     fn icon_name(&self) -> String {
-        "folder-sync".into()
+        "syncbear".into()
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        load_tray_icon()
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {

@@ -1,0 +1,41 @@
+# Maintainer: Aureus K'Tharr <space-bear-taur@proton.me>
+pkgname=syncbear
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="RAM-capped multi-provider and local/NAS sync engine with CLI and egui desktop app"
+arch=('x86_64')
+url="https://github.com/Aureustaur/SyncBear"
+license=('MIT')
+depends=('dbus' 'gcc-libs' 'glibc' 'libsecret' 'openssl' 'wayland' 'libxkbcommon')
+makedepends=('cargo' 'rust')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/SyncBear-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/SyncBear-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --workspace
+}
+
+check() {
+  cd "${srcdir}/SyncBear-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd "${srcdir}/SyncBear-${pkgver}"
+  install -Dm755 "target/release/syncbear" "${pkgdir}/usr/bin/syncbear"
+  install -Dm755 "target/release/syncbear-gui" "${pkgdir}/usr/bin/syncbear-gui"
+  install -Dm644 "packaging/syncbear.desktop" "${pkgdir}/usr/share/applications/syncbear.desktop"
+  install -Dm644 "assets/syncbear-icon.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/syncbear.png"
+  install -Dm644 "README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 dirs = "7.0.0"
 eframe = "0.38.0"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 ksni = { version = "0.3", features = ["blocking"] }
 syncbear-core = { version = "0.1.0", path = "../syncbear-core" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }

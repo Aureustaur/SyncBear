@@ -1,3 +1,4 @@
+mod assets;
 mod runner;
 mod tray;
 
@@ -38,6 +39,7 @@ struct SyncBearGui {
     runner: RunnerHandle,
     tray_rx: Receiver<TrayEvent>,
     tray_handle: Option<TrayHandle<SyncBearTray>>,
+    logo_texture: Option<egui::TextureHandle>,
 }
 
 impl SyncBearGui {
@@ -54,6 +56,10 @@ impl SyncBearGui {
         let runner = spawn_runner(cfg.clone(), cc.egui_ctx.clone());
         let (tray_tx, tray_rx) = mpsc::channel();
         let tray_handle = spawn_tray(tray_tx, cc.egui_ctx.clone());
+        let logo_texture = assets::load_logo_color_image().map(|img| {
+            cc.egui_ctx
+                .load_texture("syncbear-logo", img, egui::TextureOptions::LINEAR)
+        });
 
         Self {
             db_input: cfg.db_path.to_string_lossy().to_string(),
@@ -81,6 +87,7 @@ impl SyncBearGui {
             runner,
             tray_rx,
             tray_handle,
+            logo_texture,
         }
     }
 
@@ -234,7 +241,13 @@ impl eframe::App for SyncBearGui {
             }
         }
 
-        ui.heading("SyncBear");
+        ui.horizontal(|ui| {
+            if let Some(tex) = &self.logo_texture {
+                ui.image((tex.id(), tex.resolution_vec2()));
+            } else {
+                ui.heading("SyncBear");
+            }
+        });
         ui.label(format!(
             "RAM Pool: {} MB | Transfers: {} | Worker Threads: {}",
             self.cfg.ram_budget.max_buffer_pool_mb,
@@ -548,7 +561,14 @@ fn endpoint_label(ep: &Endpoint) -> String {
 }
 
 fn main() -> eframe::Result {
-    let native_options = eframe::NativeOptions::default();
+    let mut viewport = egui::ViewportBuilder::default().with_inner_size([720.0, 620.0]);
+    if let Some(icon) = assets::load_window_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+    let native_options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
     eframe::run_native(
         "SyncBear",
         native_options,

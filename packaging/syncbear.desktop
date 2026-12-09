@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SyncBear
+Comment=RAM-capped multi-provider and NAS sync engine
+Exec=syncbear-gui
+Icon=syncbear
+Terminal=false
+Categories=Utility;Network;FileTransfer;
+StartupWMClass=syncbear-gui
+Keywords=sync;nextcloud;drive;nas;backup;
