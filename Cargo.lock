@@ -4086,6 +4086,7 @@ dependencies = [
  "ksni",
  "syncbear-core",
  "tokio",
+ "zbus 5.19.0",
 ]
 
 [[package]]

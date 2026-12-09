@@ -322,11 +322,22 @@ pub struct SyncPair {
     pub ignore_patterns: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub db_path: PathBuf,
     pub minimize_to_tray: bool,
     pub autostart_enabled: bool,
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
     pub ram_budget: RamBudget,
     pub pairs: Vec<SyncPair>,
 }
@@ -340,6 +351,7 @@ impl Default for AppConfig {
             db_path: data_dir.join("state.db"),
             minimize_to_tray: true,
             autostart_enabled: false,
+            theme_mode: ThemeMode::System,
             ram_budget: RamBudget::default(),
             pairs: Vec::new(),
         }

@@ -1,17 +1,26 @@
 mod assets;
 mod runner;
+mod theme;
 mod tray;
 
 use eframe::egui;
 use ksni::blocking::Handle as TrayHandle;
-use runner::{spawn_runner, PairRunState, RunnerCommand, RunnerHandle};
+use runner::{spawn_runner, PairRunState, RunnerCommand, RunnerHandle, RunnerSnapshot};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use syncbear_core::{
     credentials, expand_tilde, install_autostart_service, is_autostart_installed, open_state_db,
-    remove_autostart_service, AppConfig, Endpoint, SyncDirection, SyncPair,
+    remove_autostart_service, AppConfig, Endpoint, SyncDirection, SyncPair, ThemeMode,
 };
+use theme::{apply_theme, probe_system_theme, AppliedTheme, SystemThemeSnapshot};
 use tray::{spawn_tray, SyncBearTray, TrayEvent};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Pairs,
+    Settings,
+    Activity,
+}
 
 struct SyncBearGui {
     cfg_path: PathBuf,
@@ -20,8 +29,8 @@ struct SyncBearGui {
     hidden_to_tray: bool,
     quit_requested: bool,
     last_tray_paused: bool,
+    active_tab: ActiveTab,
     show_wizard: bool,
-    advanced_mode: bool,
     pair_name: String,
     local_dir: String,
     target_kind: usize,
@@ -36,16 +45,22 @@ struct SyncBearGui {
     pool_mb_input: String,
     workers_input: String,
     threads_input: String,
+    chunk_kb_input: String,
     runner: RunnerHandle,
     tray_rx: Receiver<TrayEvent>,
     tray_handle: Option<TrayHandle<SyncBearTray>>,
     logo_texture: Option<egui::TextureHandle>,
+    sys_theme: SystemThemeSnapshot,
+    applied_theme: AppliedTheme,
+    last_theme_mode: ThemeMode,
 }
 
 impl SyncBearGui {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let cfg_path = AppConfig::default_config_path();
         let cfg = AppConfig::load_or_default(&cfg_path);
+        let sys_theme = probe_system_theme();
+        let applied_theme = apply_theme(&cc.egui_ctx, cfg.theme_mode, &sys_theme);
         let default_local = dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("SyncBear")
@@ -66,14 +81,16 @@ impl SyncBearGui {
             pool_mb_input: cfg.ram_budget.max_buffer_pool_mb.to_string(),
             workers_input: cfg.ram_budget.max_concurrent_transfers.to_string(),
             threads_input: cfg.ram_budget.worker_threads.to_string(),
+            chunk_kb_input: cfg.ram_budget.chunk_size_kb.to_string(),
+            last_theme_mode: cfg.theme_mode,
             cfg_path,
             cfg,
             status_msg: "Ready".into(),
             hidden_to_tray: false,
             quit_requested: false,
             last_tray_paused: false,
+            active_tab: ActiveTab::Pairs,
             show_wizard: false,
-            advanced_mode: false,
             pair_name: "Nextcloud Docs".into(),
             local_dir: default_local,
             target_kind: 0,
@@ -88,6 +105,8 @@ impl SyncBearGui {
             tray_rx,
             tray_handle,
             logo_texture,
+            sys_theme,
+            applied_theme,
         }
     }
 
@@ -169,27 +188,556 @@ impl SyncBearGui {
         self.save_config();
     }
 
-    fn save_config(&mut self) {
-        if self.advanced_mode {
-            self.cfg.db_path = expand_tilde(&PathBuf::from(self.db_input.trim()));
-            if let Ok(mb) = self.pool_mb_input.trim().parse::<usize>() {
-                self.cfg.ram_budget.max_buffer_pool_mb = mb;
-            }
-            if let Ok(w) = self.workers_input.trim().parse::<usize>() {
-                self.cfg.ram_budget.max_concurrent_transfers = w;
-            }
-            if let Ok(t) = self.threads_input.trim().parse::<usize>() {
-                self.cfg.ram_budget.worker_threads = t;
-            }
+    fn save_settings_inputs(&mut self) {
+        self.cfg.db_path = expand_tilde(&PathBuf::from(self.db_input.trim()));
+        if let Ok(mb) = self.pool_mb_input.trim().parse::<usize>() {
+            self.cfg.ram_budget.max_buffer_pool_mb = mb;
         }
+        if let Ok(w) = self.workers_input.trim().parse::<usize>() {
+            self.cfg.ram_budget.max_concurrent_transfers = w;
+        }
+        if let Ok(t) = self.threads_input.trim().parse::<usize>() {
+            self.cfg.ram_budget.worker_threads = t;
+        }
+        if let Ok(kb) = self.chunk_kb_input.trim().parse::<usize>() {
+            self.cfg.ram_budget.chunk_size_kb = kb;
+        }
+        self.save_config();
+    }
+
+    fn save_config(&mut self) {
         let _ = open_state_db(&self.cfg.db_path);
         match self.cfg.save(&self.cfg_path) {
             Ok(()) => {
                 *self.runner.shared_cfg.write().expect("cfg lock") = self.cfg.clone();
-                self.status_msg = format!("Saved config & DB ({})", self.cfg.db_path.display());
+                self.status_msg = format!("Saved config ({})", self.cfg_path.display());
             }
             Err(e) => self.status_msg = format!("Error: {e}"),
         }
+    }
+
+    fn draw_header(&mut self, ui: &mut egui::Ui, snapshot: &RunnerSnapshot, ctx: &egui::Context) {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(tex) = &self.logo_texture {
+                let mut size = tex.resolution_vec2();
+                let max_h = 34.0;
+                if size.y > max_h {
+                    let scale = max_h / size.y;
+                    size *= scale;
+                }
+                ui.image((tex.id(), size));
+            } else {
+                ui.heading("SyncBear");
+            }
+
+            ui.add_space(12.0);
+
+            for (tab, label) in [
+                (ActiveTab::Pairs, "Pairs"),
+                (ActiveTab::Settings, "Settings"),
+                (ActiveTab::Activity, "Activity"),
+            ] {
+                if ui
+                    .selectable_label(self.active_tab == tab, label)
+                    .clicked()
+                {
+                    self.active_tab = tab;
+                }
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("theme_selector")
+                    .width(96.0)
+                    .selected_text(match self.cfg.theme_mode {
+                        ThemeMode::System => "System",
+                        ThemeMode::Light => "Light",
+                        ThemeMode::Dark => "Dark",
+                    })
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_value(&mut self.cfg.theme_mode, ThemeMode::System, "System")
+                            .changed()
+                        {
+                            self.sys_theme = probe_system_theme();
+                            self.applied_theme = apply_theme(ctx, self.cfg.theme_mode, &self.sys_theme);
+                            self.last_theme_mode = self.cfg.theme_mode;
+                            self.save_config();
+                        }
+                        if ui
+                            .selectable_value(&mut self.cfg.theme_mode, ThemeMode::Light, "Light")
+                            .changed()
+                        {
+                            self.applied_theme = apply_theme(ctx, self.cfg.theme_mode, &self.sys_theme);
+                            self.last_theme_mode = self.cfg.theme_mode;
+                            self.save_config();
+                        }
+                        if ui
+                            .selectable_value(&mut self.cfg.theme_mode, ThemeMode::Dark, "Dark")
+                            .changed()
+                        {
+                            self.applied_theme = apply_theme(ctx, self.cfg.theme_mode, &self.sys_theme);
+                            self.last_theme_mode = self.cfg.theme_mode;
+                            self.save_config();
+                        }
+                    });
+
+                let pause_lbl = if snapshot.global_paused {
+                    "Resume"
+                } else {
+                    "Pause"
+                };
+                if ui.button(pause_lbl).clicked() {
+                    let _ = self
+                        .runner
+                        .cmd_tx
+                        .send(RunnerCommand::SetPaused(!snapshot.global_paused));
+                }
+
+                let sync_btn = egui::Button::new(if snapshot.syncing_all {
+                    "Syncing..."
+                } else {
+                    "Sync All"
+                })
+                .fill(self.applied_theme.accent);
+                if ui.add_enabled(!snapshot.syncing_all, sync_btn).clicked() {
+                    let _ = self.runner.cmd_tx.send(RunnerCommand::SyncAll);
+                }
+            });
+        });
+    }
+
+    fn draw_pairs_tab(&mut self, ui: &mut egui::Ui, snapshot: &RunnerSnapshot) {
+        ui.horizontal(|ui| {
+            ui.heading("Sync Pairs");
+            ui.label(
+                egui::RichText::new(format!("({})", self.cfg.pairs.len()))
+                    .color(self.applied_theme.muted_text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("+ Add Sync Pair").clicked() {
+                    self.show_wizard = true;
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+
+        let mut pair_to_sync: Option<String> = None;
+        let mut pair_to_toggle: Option<usize> = None;
+        let mut pair_to_delete: Option<usize> = None;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if self.cfg.pairs.is_empty() {
+                let empty_frame = egui::Frame::new()
+                    .fill(self.applied_theme.card_bg)
+                    .stroke(self.applied_theme.card_stroke)
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::same(18));
+                empty_frame.show(ui, |ui| {
+                    ui.strong("No sync pairs configured yet");
+                    ui.label(
+                        egui::RichText::new(
+                            "Click '+ Add Sync Pair' to connect Nextcloud, Google Drive, NAS/SMB, or local folders.",
+                        )
+                        .color(self.applied_theme.muted_text),
+                    );
+                });
+                return;
+            }
+
+            for (idx, p) in self.cfg.pairs.iter().enumerate() {
+                let rt_status = snapshot
+                    .pair_statuses
+                    .get(&p.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let (badge_text, badge_color) = if !p.enabled {
+                    ("Disabled", self.applied_theme.muted_text)
+                } else {
+                    match rt_status.state {
+                        PairRunState::Idle => ("Idle", self.applied_theme.accent),
+                        PairRunState::Syncing => ("Syncing", self.applied_theme.warning),
+                        PairRunState::Synced => ("Synced", self.applied_theme.success),
+                        PairRunState::Paused => ("Paused", self.applied_theme.warning),
+                        PairRunState::Error => ("Error", self.applied_theme.danger),
+                    }
+                };
+
+                let card = egui::Frame::new()
+                    .fill(self.applied_theme.card_bg)
+                    .stroke(self.applied_theme.card_stroke)
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::same(14));
+
+                card.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(&p.name);
+                        ui.label(
+                            egui::RichText::new(format!("[{badge_text}]"))
+                                .strong()
+                                .color(badge_color),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(direction_label(p.direction))
+                                    .small()
+                                    .color(self.applied_theme.muted_text),
+                            );
+                        });
+                    });
+
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}  ->  {}",
+                            endpoint_label(&p.source),
+                            endpoint_label(&p.target)
+                        ))
+                        .monospace()
+                        .small(),
+                    );
+                    ui.label(
+                        egui::RichText::new(&rt_status.last_message)
+                            .small()
+                            .color(self.applied_theme.muted_text),
+                    );
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                p.enabled && rt_status.state != PairRunState::Syncing,
+                                egui::Button::new("Sync Now"),
+                            )
+                            .clicked()
+                        {
+                            pair_to_sync = Some(p.id.clone());
+                        }
+                        if ui.button(if p.enabled { "Pause" } else { "Enable" }).clicked() {
+                            pair_to_toggle = Some(idx);
+                        }
+                        if ui.button("Delete").clicked() {
+                            pair_to_delete = Some(idx);
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+            }
+        });
+
+        if let Some(id) = pair_to_sync {
+            let _ = self.runner.cmd_tx.send(RunnerCommand::SyncPair(id));
+        }
+        if let Some(idx) = pair_to_toggle {
+            if let Some(p) = self.cfg.pairs.get_mut(idx) {
+                p.enabled = !p.enabled;
+            }
+            self.save_config();
+        }
+        if let Some(idx) = pair_to_delete {
+            self.cfg.pairs.remove(idx);
+            self.save_config();
+        }
+    }
+
+    fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Engine & System Settings");
+        ui.add_space(6.0);
+
+        let card = egui::Frame::new()
+            .fill(self.applied_theme.card_bg)
+            .stroke(self.applied_theme.card_stroke)
+            .corner_radius(8)
+            .inner_margin(egui::Margin::same(14));
+
+        card.show(ui, |ui| {
+            ui.strong("RAM Budget & State Database");
+            ui.add_space(4.0);
+            egui::Grid::new("settings_grid")
+                .num_columns(2)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("SQLite DB path:");
+                    ui.add(egui::TextEdit::singleline(&mut self.db_input).desired_width(360.0));
+                    ui.end_row();
+
+                    ui.label("Buffer pool (MB):");
+                    ui.add(egui::TextEdit::singleline(&mut self.pool_mb_input).desired_width(120.0));
+                    ui.end_row();
+
+                    ui.label("Concurrent transfers:");
+                    ui.add(egui::TextEdit::singleline(&mut self.workers_input).desired_width(120.0));
+                    ui.end_row();
+
+                    ui.label("Worker threads:");
+                    ui.add(egui::TextEdit::singleline(&mut self.threads_input).desired_width(120.0));
+                    ui.end_row();
+
+                    ui.label("Chunk size (KB):");
+                    ui.add(egui::TextEdit::singleline(&mut self.chunk_kb_input).desired_width(120.0));
+                    ui.end_row();
+                });
+
+            ui.add_space(8.0);
+            if ui.button("Apply & Save Budget Settings").clicked() {
+                self.save_settings_inputs();
+            }
+        });
+
+        ui.add_space(10.0);
+
+        card.show(ui, |ui| {
+            ui.strong("Desktop Integration");
+            ui.add_space(4.0);
+            if ui
+                .checkbox(&mut self.cfg.minimize_to_tray, "Minimize to system tray on close")
+                .changed()
+            {
+                self.save_config();
+            }
+
+            let mut autostart = self.cfg.autostart_enabled;
+            if ui
+                .checkbox(&mut autostart, "Start SyncBear at login (systemd user)")
+                .changed()
+            {
+                if autostart {
+                    let exe = std::env::current_exe()
+                        .unwrap_or_else(|_| PathBuf::from("syncbear-gui"));
+                    match install_autostart_service(&exe) {
+                        Ok(_) => {
+                            self.cfg.autostart_enabled = true;
+                            self.status_msg = "Autostart enabled".into();
+                        }
+                        Err(e) => {
+                            self.cfg.autostart_enabled = false;
+                            self.status_msg = format!("Autostart error: {e}");
+                        }
+                    }
+                } else {
+                    match remove_autostart_service() {
+                        Ok(()) => {
+                            self.cfg.autostart_enabled = false;
+                            self.status_msg = "Autostart disabled".into();
+                        }
+                        Err(e) => self.status_msg = format!("Autostart error: {e}"),
+                    }
+                }
+                self.save_config();
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "systemd unit installed: {}",
+                    is_autostart_installed()
+                ))
+                .small()
+                .color(self.applied_theme.muted_text),
+            );
+        });
+    }
+
+    fn draw_activity_tab(&mut self, ui: &mut egui::Ui, snapshot: &RunnerSnapshot) {
+        ui.horizontal(|ui| {
+            ui.heading("Activity Log");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Clear").clicked() {
+                    let _ = self.runner.cmd_tx.send(RunnerCommand::ClearActivity);
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        let card = egui::Frame::new()
+            .fill(self.applied_theme.card_bg)
+            .stroke(self.applied_theme.card_stroke)
+            .corner_radius(8)
+            .inner_margin(egui::Margin::same(12));
+
+        card.show(ui, |ui| {
+            if snapshot.activity_log.is_empty() {
+                ui.label(
+                    egui::RichText::new("No sync activity recorded yet in this session.")
+                        .color(self.applied_theme.muted_text),
+                );
+                return;
+            }
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for entry in &snapshot.activity_log {
+                    let color = match entry.level {
+                        PairRunState::Synced => self.applied_theme.success,
+                        PairRunState::Paused => self.applied_theme.warning,
+                        PairRunState::Error => self.applied_theme.danger,
+                        _ => self.applied_theme.accent,
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(&entry.timestamp)
+                                .monospace()
+                                .small()
+                                .color(self.applied_theme.muted_text),
+                        );
+                        ui.colored_label(color, &entry.pair_name);
+                        ui.label(&entry.message);
+                    });
+                }
+            });
+        });
+    }
+
+    fn draw_wizard_window(&mut self, ctx: &egui::Context, snapshot: &RunnerSnapshot) {
+        if !self.show_wizard {
+            return;
+        }
+        let mut open = self.show_wizard;
+        egui::Window::new("Add Sync Pair")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                egui::Grid::new("wizard_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Pair name:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.pair_name).desired_width(300.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("Local folder:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.local_dir).desired_width(300.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("Direction:");
+                        egui::ComboBox::from_id_salt("wizard_dir")
+                            .selected_text(match self.direction_idx {
+                                1 => "Upload Only",
+                                2 => "Download Only",
+                                _ => "Bidirectional",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.direction_idx, 0, "Bidirectional");
+                                ui.selectable_value(&mut self.direction_idx, 1, "Upload Only");
+                                ui.selectable_value(&mut self.direction_idx, 2, "Download Only");
+                            });
+                        ui.end_row();
+
+                        ui.label("Target provider:");
+                        egui::ComboBox::from_id_salt("wizard_ep")
+                            .selected_text(match self.target_kind {
+                                1 => "Dropbox",
+                                2 => "Google Drive",
+                                3 => "NAS / SMB",
+                                4 => "Local",
+                                _ => "Nextcloud",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.target_kind, 0, "Nextcloud");
+                                ui.selectable_value(&mut self.target_kind, 1, "Dropbox");
+                                ui.selectable_value(&mut self.target_kind, 2, "Google Drive");
+                                ui.selectable_value(&mut self.target_kind, 3, "NAS / SMB");
+                                ui.selectable_value(&mut self.target_kind, 4, "Local");
+                            });
+                        ui.end_row();
+
+                        if self.target_kind == 0 {
+                            ui.label("Nextcloud URL:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.nc_url).desired_width(300.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Username:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.nc_user).desired_width(300.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("App password:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.nc_password)
+                                    .password(true)
+                                    .desired_width(300.0),
+                            );
+                            ui.end_row();
+                        } else if self.target_kind == 2 {
+                            ui.label("Folder ID (optional):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.gdrive_folder_id)
+                                    .desired_width(300.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("OAuth token (optional):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.gdrive_token)
+                                    .password(true)
+                                    .desired_width(300.0),
+                            );
+                            ui.end_row();
+                        }
+
+                        ui.label("Remote / NAS path:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.remote_or_mount)
+                                .desired_width(300.0),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !snapshot.testing_connection,
+                            egui::Button::new(if snapshot.testing_connection {
+                                "Testing..."
+                            } else {
+                                "Test Connection"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        let endpoint = self.build_wizard_target();
+                        let nc_password = if self.target_kind == 0 && !self.nc_password.is_empty() {
+                            Some(self.nc_password.clone())
+                        } else {
+                            None
+                        };
+                        let gdrive_token =
+                            if self.target_kind == 2 && !self.gdrive_token.is_empty() {
+                                Some(self.gdrive_token.clone())
+                            } else {
+                                None
+                            };
+                        let _ = self.runner.cmd_tx.send(RunnerCommand::TestEndpoint {
+                            endpoint,
+                            nc_password,
+                            gdrive_token,
+                        });
+                    }
+
+                    if ui.button("Create & Save Pair").clicked() {
+                        self.add_pair_from_wizard();
+                        self.show_wizard = false;
+                    }
+                });
+
+                if let Some(res) = &snapshot.test_connection_result {
+                    ui.add_space(4.0);
+                    match res {
+                        Ok(msg) => {
+                            ui.colored_label(self.applied_theme.success, format!("OK: {msg}"))
+                        }
+                        Err(err) => {
+                            ui.colored_label(self.applied_theme.danger, format!("Failed: {err}"))
+                        }
+                    };
+                }
+            });
+        self.show_wizard = open;
     }
 }
 
@@ -197,6 +745,11 @@ impl eframe::App for SyncBearGui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let snapshot = self.runner.status_rx.borrow().clone();
+
+        if self.cfg.theme_mode != self.last_theme_mode {
+            self.applied_theme = apply_theme(&ctx, self.cfg.theme_mode, &self.sys_theme);
+            self.last_theme_mode = self.cfg.theme_mode;
+        }
 
         while let Ok(ev) = self.tray_rx.try_recv() {
             match ev {
@@ -241,308 +794,70 @@ impl eframe::App for SyncBearGui {
             }
         }
 
-        ui.horizontal(|ui| {
-            if let Some(tex) = &self.logo_texture {
-                ui.image((tex.id(), tex.resolution_vec2()));
-            } else {
-                ui.heading("SyncBear");
-            }
-        });
-        ui.label(format!(
-            "RAM Pool: {} MB | Transfers: {} | Worker Threads: {}",
-            self.cfg.ram_budget.max_buffer_pool_mb,
-            self.cfg.ram_budget.max_concurrent_transfers,
-            self.cfg.ram_budget.worker_threads,
-        ));
-        ui.label(format!("DB: {}", self.cfg.db_path.display()));
-        ui.separator();
-
-        ui.horizontal_wrapped(|ui| {
-            let sync_btn_label = if snapshot.syncing_all {
-                "Syncing..."
-            } else {
-                "Sync All Now"
-            };
-            if ui
-                .add_enabled(!snapshot.syncing_all, egui::Button::new(sync_btn_label))
-                .clicked()
-            {
-                let _ = self.runner.cmd_tx.send(RunnerCommand::SyncAll);
-            }
-
-            let pause_label = if snapshot.global_paused {
-                "Resume Background Sync"
-            } else {
-                "Pause Background Sync"
-            };
-            if ui.button(pause_label).clicked() {
-                let _ = self
-                    .runner
-                    .cmd_tx
-                    .send(RunnerCommand::SetPaused(!snapshot.global_paused));
-            }
-
-            if ui.button("+ Add Sync Pair (Wizard)").clicked() {
-                self.show_wizard = !self.show_wizard;
-            }
-            ui.checkbox(&mut self.advanced_mode, "Advanced (RAM / Threads / DB)");
-            if ui
-                .checkbox(&mut self.cfg.minimize_to_tray, "Minimize to tray")
-                .changed()
-            {
-                self.save_config();
-            }
-        });
-
-        let mut autostart = self.cfg.autostart_enabled;
-        if ui
-            .checkbox(&mut autostart, "Start at boot (systemd user)")
-            .changed()
-        {
-            if autostart {
-                let exe =
-                    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("syncbear-gui"));
-                match install_autostart_service(&exe) {
-                    Ok(_) => {
-                        self.cfg.autostart_enabled = true;
-                        self.status_msg = "Autostart enabled".into();
-                    }
-                    Err(e) => {
-                        self.cfg.autostart_enabled = false;
-                        self.status_msg = format!("Autostart error: {e}");
-                    }
-                }
-            } else {
-                match remove_autostart_service() {
-                    Ok(()) => {
-                        self.cfg.autostart_enabled = false;
-                        self.status_msg = "Autostart disabled".into();
-                    }
-                    Err(e) => {
-                        self.status_msg = format!("Autostart error: {e}");
-                    }
-                }
-            }
-            self.save_config();
-        }
-
-        if self.advanced_mode {
-            ui.separator();
-            ui.label("Advanced RAM, Thread & Database Settings");
-            ui.horizontal(|ui| {
-                ui.label("SQLite DB path:");
-                ui.text_edit_singleline(&mut self.db_input);
-            });
-            ui.horizontal(|ui| {
-                ui.label("Buffer pool (MB):");
-                ui.text_edit_singleline(&mut self.pool_mb_input);
-            });
-            ui.horizontal(|ui| {
-                ui.label("Concurrent transfers:");
-                ui.text_edit_singleline(&mut self.workers_input);
-            });
-            ui.horizontal(|ui| {
-                ui.label("Worker threads:");
-                ui.text_edit_singleline(&mut self.threads_input);
-            });
-            if ui.button("Apply Advanced Settings").clicked() {
-                self.save_config();
-            }
-        }
-
-        if self.show_wizard {
-            ui.separator();
-            ui.strong("Sync Pair Setup Wizard");
-            ui.horizontal(|ui| {
-                ui.label("Pair name:");
-                ui.text_edit_singleline(&mut self.pair_name);
-            });
-            ui.horizontal(|ui| {
-                ui.label("Local folder:");
-                ui.text_edit_singleline(&mut self.local_dir);
-            });
-            egui::ComboBox::from_label("Direction")
-                .selected_text(match self.direction_idx {
-                    1 => "Upload Only",
-                    2 => "Download Only",
-                    _ => "Bidirectional",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.direction_idx, 0, "Bidirectional");
-                    ui.selectable_value(&mut self.direction_idx, 1, "Upload Only");
-                    ui.selectable_value(&mut self.direction_idx, 2, "Download Only");
-                });
-            egui::ComboBox::from_label("Endpoint type")
-                .selected_text(match self.target_kind {
-                    1 => "Dropbox",
-                    2 => "Google Drive",
-                    3 => "NAS / SMB",
-                    4 => "Local",
-                    _ => "Nextcloud",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.target_kind, 0, "Nextcloud");
-                    ui.selectable_value(&mut self.target_kind, 1, "Dropbox");
-                    ui.selectable_value(&mut self.target_kind, 2, "Google Drive");
-                    ui.selectable_value(&mut self.target_kind, 3, "NAS / SMB");
-                    ui.selectable_value(&mut self.target_kind, 4, "Local");
-                });
-
-            if self.target_kind == 0 {
-                ui.horizontal(|ui| {
-                    ui.label("Nextcloud URL:");
-                    ui.text_edit_singleline(&mut self.nc_url);
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Username:");
-                    ui.text_edit_singleline(&mut self.nc_user);
-                });
-                ui.horizontal(|ui| {
-                    ui.label("App password:");
-                    ui.add(egui::TextEdit::singleline(&mut self.nc_password).password(true));
-                });
-            } else if self.target_kind == 2 {
-                ui.horizontal(|ui| {
-                    ui.label("Folder ID (optional):");
-                    ui.text_edit_singleline(&mut self.gdrive_folder_id);
-                });
-                ui.horizontal(|ui| {
-                    ui.label("OAuth token (optional):");
-                    ui.add(egui::TextEdit::singleline(&mut self.gdrive_token).password(true));
-                });
-            }
-
-            ui.horizontal(|ui| {
-                ui.label("Remote / NAS path:");
-                ui.text_edit_singleline(&mut self.remote_or_mount);
-            });
-
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !snapshot.testing_connection,
-                        egui::Button::new(if snapshot.testing_connection {
-                            "Testing..."
-                        } else {
-                            "Test Connection"
-                        }),
-                    )
-                    .clicked()
-                {
-                    let endpoint = self.build_wizard_target();
-                    let nc_password = if self.target_kind == 0 && !self.nc_password.is_empty() {
-                        Some(self.nc_password.clone())
-                    } else {
-                        None
-                    };
-                    let gdrive_token = if self.target_kind == 2 && !self.gdrive_token.is_empty() {
-                        Some(self.gdrive_token.clone())
-                    } else {
-                        None
-                    };
-                    let _ = self.runner.cmd_tx.send(RunnerCommand::TestEndpoint {
-                        endpoint,
-                        nc_password,
-                        gdrive_token,
-                    });
-                }
-
-                if ui.button("Create & Save Pair").clicked() {
-                    self.add_pair_from_wizard();
-                    self.show_wizard = false;
-                }
-            });
-
-            if let Some(res) = &snapshot.test_connection_result {
-                match res {
-                    Ok(msg) => ui.colored_label(egui::Color32::LIGHT_GREEN, format!("OK: {msg}")),
-                    Err(err) => ui.colored_label(egui::Color32::LIGHT_RED, format!("Failed: {err}")),
-                };
-            }
-        }
-
-        ui.separator();
-        ui.strong(format!("Configured Pairs ({}):", self.cfg.pairs.len()));
-
-        let mut pair_to_sync: Option<String> = None;
-        let mut pair_to_toggle: Option<usize> = None;
-        let mut pair_to_delete: Option<usize> = None;
-
-        egui::ScrollArea::vertical()
-            .max_height(260.0)
+        egui::Panel::top("syncbear_header")
+            .frame(
+                egui::Frame::new()
+                    .fill(self.applied_theme.card_bg)
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .stroke(self.applied_theme.card_stroke),
+            )
             .show(ui, |ui| {
-                if self.cfg.pairs.is_empty() {
-                    ui.label("No sync pairs configured yet. Click '+ Add Sync Pair (Wizard)'.");
-                }
-                for (idx, p) in self.cfg.pairs.iter().enumerate() {
-                    let rt_status = snapshot
-                        .pair_statuses
-                        .get(&p.id)
-                        .cloned()
-                        .unwrap_or_default();
-                    let (badge_text, badge_color) = if !p.enabled {
-                        ("Disabled", egui::Color32::GRAY)
-                    } else {
-                        match rt_status.state {
-                            PairRunState::Idle => ("Idle", egui::Color32::LIGHT_BLUE),
-                            PairRunState::Syncing => ("Syncing", egui::Color32::YELLOW),
-                            PairRunState::Synced => ("Synced", egui::Color32::LIGHT_GREEN),
-                            PairRunState::Paused => ("Paused", egui::Color32::GOLD),
-                            PairRunState::Error => ("Error", egui::Color32::LIGHT_RED),
-                        }
-                    };
-
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.strong(&p.name);
-                            ui.colored_label(badge_color, format!("[{badge_text}]"));
-                            ui.label(format!("({:?})", p.direction));
-                        });
-                        ui.label(format!("{} -> {}", endpoint_label(&p.source), endpoint_label(&p.target)));
-                        ui.small(&rt_status.last_message);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    p.enabled && rt_status.state != PairRunState::Syncing,
-                                    egui::Button::new("Sync Now"),
-                                )
-                                .clicked()
-                            {
-                                pair_to_sync = Some(p.id.clone());
-                            }
-                            let toggle_lbl = if p.enabled { "Pause" } else { "Enable" };
-                            if ui.button(toggle_lbl).clicked() {
-                                pair_to_toggle = Some(idx);
-                            }
-                            if ui.button("Delete").clicked() {
-                                pair_to_delete = Some(idx);
-                            }
-                        });
-                    });
-                }
+                self.draw_header(ui, &snapshot, &ctx);
             });
 
-        if let Some(id) = pair_to_sync {
-            let _ = self.runner.cmd_tx.send(RunnerCommand::SyncPair(id));
-        }
-        if let Some(idx) = pair_to_toggle {
-            if let Some(p) = self.cfg.pairs.get_mut(idx) {
-                p.enabled = !p.enabled;
-            }
-            self.save_config();
-        }
-        if let Some(idx) = pair_to_delete {
-            self.cfg.pairs.remove(idx);
-            self.save_config();
-        }
+        egui::Panel::bottom("syncbear_footer")
+            .frame(
+                egui::Frame::new()
+                    .fill(self.applied_theme.card_bg)
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .stroke(self.applied_theme.card_stroke),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} | {}",
+                            self.status_msg, snapshot.last_global_msg
+                        ))
+                        .small()
+                        .color(self.applied_theme.muted_text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "RAM {} MB • {} transfers • {} threads",
+                                self.cfg.ram_budget.max_buffer_pool_mb,
+                                self.cfg.ram_budget.max_concurrent_transfers,
+                                self.cfg.ram_budget.worker_threads
+                            ))
+                            .small()
+                            .color(self.applied_theme.muted_text),
+                        );
+                    });
+                });
+            });
 
-        ui.separator();
-        ui.label(format!(
-            "Status: {} | Runner: {} | Unit exists: {}",
-            self.status_msg,
-            snapshot.last_global_msg,
-            is_autostart_installed()
-        ));
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(self.applied_theme.window_bg)
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ui, |ui| match self.active_tab {
+                ActiveTab::Pairs => self.draw_pairs_tab(ui, &snapshot),
+                ActiveTab::Settings => self.draw_settings_tab(ui),
+                ActiveTab::Activity => self.draw_activity_tab(ui, &snapshot),
+            });
+
+        self.draw_wizard_window(&ctx, &snapshot);
+    }
+}
+
+fn direction_label(d: SyncDirection) -> &'static str {
+    match d {
+        SyncDirection::Bidirectional => "Bidirectional",
+        SyncDirection::UploadOnly => "Upload Only",
+        SyncDirection::DownloadOnly => "Download Only",
     }
 }
 
@@ -561,7 +876,9 @@ fn endpoint_label(ep: &Endpoint) -> String {
 }
 
 fn main() -> eframe::Result {
-    let mut viewport = egui::ViewportBuilder::default().with_inner_size([720.0, 620.0]);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([820.0, 620.0])
+        .with_min_inner_size([640.0, 460.0]);
     if let Some(icon) = assets::load_window_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }

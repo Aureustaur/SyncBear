@@ -1,10 +1,11 @@
 use eframe::egui;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use syncbear_core::providers::gdrive::GoogleDriveDriver;
 use syncbear_core::providers::nextcloud::NextcloudClient;
 use syncbear_core::providers::StorageDriver;
+use syncbear_core::timeparse::format_utc_compact;
 use syncbear_core::{
     run_sync_pair_async, test_endpoint_connection, AppConfig, BufferPool, Endpoint, SyncPair,
     SyncReport,
@@ -35,11 +36,20 @@ impl Default for PairRuntimeStatus {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ActivityEntry {
+    pub timestamp: String,
+    pub pair_name: String,
+    pub level: PairRunState,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RunnerSnapshot {
     pub global_paused: bool,
     pub syncing_all: bool,
     pub pair_statuses: HashMap<String, PairRuntimeStatus>,
+    pub activity_log: VecDeque<ActivityEntry>,
     pub last_global_msg: String,
     pub test_connection_result: Option<Result<String, String>>,
     pub testing_connection: bool,
@@ -50,6 +60,7 @@ pub enum RunnerCommand {
     SyncAll,
     SyncPair(String),
     SetPaused(bool),
+    ClearActivity,
     TestEndpoint {
         endpoint: Endpoint,
         nc_password: Option<String>,
@@ -117,6 +128,10 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                             "Background sync resumed".into()
                                         };
                                     });
+                                    ctx.request_repaint();
+                                }
+                                Some(RunnerCommand::ClearActivity) => {
+                                    status_tx.send_modify(|s| s.activity_log.clear());
                                     ctx.request_repaint();
                                 }
                                 Some(RunnerCommand::TestEndpoint {
@@ -281,6 +296,12 @@ async fn execute_pair_with_status(
     let db_path = pair.db_path_override.as_deref().unwrap_or(&cfg.db_path);
     let outcome = run_sync_pair_async(db_path, pair, &pool).await;
 
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stamp = format_utc_compact(now_secs);
+
     status_tx.send_modify(|s| {
         let runtime = match outcome {
             Ok(report) => status_from_report(&report),
@@ -289,6 +310,15 @@ async fn execute_pair_with_status(
                 last_message: err,
             },
         };
+        s.activity_log.push_front(ActivityEntry {
+            timestamp: stamp,
+            pair_name: pair.name.clone(),
+            level: runtime.state,
+            message: runtime.last_message.clone(),
+        });
+        while s.activity_log.len() > 100 {
+            s.activity_log.pop_back();
+        }
         s.pair_statuses.insert(pair.id.clone(), runtime);
     });
     ctx.request_repaint();
