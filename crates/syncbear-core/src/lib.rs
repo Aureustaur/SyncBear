@@ -5,7 +5,8 @@ pub mod timeparse;
 pub mod watcher;
 
 pub use engine::{
-    run_sync_pair, run_sync_pair_async, run_sync_pair_async_with_progress, SyncProgress,
+    preview_sync_pair, preview_sync_pair_async, run_sync_pair, run_sync_pair_async,
+    run_sync_pair_async_with_progress, SyncPlanPreview, SyncProgress,
 };
 pub use providers::{
     build_driver, list_endpoint_subdirs, test_endpoint_connection, FileEntry, StorageDriver,

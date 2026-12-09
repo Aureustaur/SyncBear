@@ -23,6 +23,29 @@ pub struct SyncProgress {
     pub bytes_total: u64,
 }
 
+/// Planned operations produced by a dry-run without modifying files or SQLite state.
+#[derive(Debug, Default, Clone)]
+pub struct SyncPlanPreview {
+    pub pair_id: String,
+    pub pair_name: String,
+    pub paused_reason: Option<String>,
+    pub uploads: Vec<String>,
+    pub downloads: Vec<String>,
+    pub delete_local: Vec<String>,
+    pub delete_remote: Vec<String>,
+    pub conflicts: Vec<String>,
+    pub skipped: usize,
+    pub warnings: Vec<String>,
+}
+
+struct PlannedPair {
+    src_driver: Arc<Box<dyn StorageDriver>>,
+    dst_driver: Arc<Box<dyn StorageDriver>>,
+    metadata_ops: Vec<EngineOp>,
+    transfer_ops: Vec<EngineOp>,
+    report: SyncReport,
+}
+
 #[derive(Debug, Clone)]
 enum EngineOp {
     Upload {
@@ -155,6 +178,48 @@ pub async fn run_sync_pair_async(
     run_sync_pair_async_with_progress(db_path, pair, pool, None).await
 }
 
+/// Blocking dry-run preview returning planned sync actions without modifying files or SQLite.
+pub fn preview_sync_pair(
+    db_path: &Path,
+    pair: &SyncPair,
+    budget: &RamBudget,
+) -> Result<SyncPlanPreview, String> {
+    budget.validate()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(budget.worker_threads)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+    rt.block_on(preview_sync_pair_async(db_path, pair))
+}
+
+/// Async dry-run preview returning planned sync actions without modifying files or SQLite.
+pub async fn preview_sync_pair_async(
+    db_path: &Path,
+    pair: &SyncPair,
+) -> Result<SyncPlanPreview, String> {
+    let planned = plan_pair_ops(db_path, pair, true).await?;
+    let mut preview = SyncPlanPreview {
+        pair_id: pair.id.clone(),
+        pair_name: pair.name.clone(),
+        paused_reason: planned.report.paused_reason,
+        skipped: planned.report.skipped,
+        warnings: planned.report.warnings,
+        ..Default::default()
+    };
+    for op in planned.transfer_ops {
+        match op {
+            EngineOp::Upload { rel_path, .. } => preview.uploads.push(rel_path),
+            EngineOp::Download { rel_path, .. } => preview.downloads.push(rel_path),
+            EngineOp::DeleteLocal { rel_path, .. } => preview.delete_local.push(rel_path),
+            EngineOp::DeleteRemote { rel_path, .. } => preview.delete_remote.push(rel_path),
+            EngineOp::ConflictCopyAndSync { rel_path, .. } => preview.conflicts.push(rel_path),
+            EngineOp::RefreshBaseline { .. } | EngineOp::PruneBaseline { .. } => {}
+        }
+    }
+    Ok(preview)
+}
+
 /// Async entrypoint executing any `SyncPair` with optional live progress reporting.
 pub async fn run_sync_pair_async_with_progress(
     db_path: &Path,
@@ -162,11 +227,170 @@ pub async fn run_sync_pair_async_with_progress(
     pool: &BufferPool,
     progress_tx: Option<mpsc::UnboundedSender<SyncProgress>>,
 ) -> Result<SyncReport, String> {
+    let planned = plan_pair_ops(db_path, pair, false).await?;
+    let mut report = planned.report;
+    if report.paused_reason.is_some() {
+        return Ok(report);
+    }
+    let metadata_ops = planned.metadata_ops;
+    let transfer_ops = planned.transfer_ops;
+    let src_driver = planned.src_driver;
+    let dst_driver = planned.dst_driver;
+
+    let executed = execute_transfer_ops(
+        &pair.id,
+        transfer_ops,
+        src_driver,
+        dst_driver,
+        pool.clone(),
+        progress_tx,
+    )
+    .await?;
+
+    let db_path_w = db_path.to_path_buf();
+    let pair_id_w = pair.id.clone();
+    let mut uploaded = 0usize;
+    let mut downloaded = 0usize;
+    let mut deleted_local = 0usize;
+    let mut deleted_remote = 0usize;
+    let mut conflicts = 0usize;
+    let mut bytes_transferred = 0u64;
+
+    for item in &executed {
+        match item {
+            ExecutedEngineOp::Uploaded { bytes, .. } => {
+                uploaded += 1;
+                bytes_transferred += *bytes;
+            }
+            ExecutedEngineOp::Downloaded { bytes, .. } => {
+                downloaded += 1;
+                bytes_transferred += *bytes;
+            }
+            ExecutedEngineOp::ConflictResolved { bytes, .. } => {
+                conflicts += 1;
+                bytes_transferred += *bytes;
+            }
+            ExecutedEngineOp::DeletedLocal { .. } => deleted_local += 1,
+            ExecutedEngineOp::DeletedRemote { .. } => deleted_remote += 1,
+        }
+    }
+
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let conn = open_state_db(&db_path_w).map_err(|e| e.to_string())?;
+        for op in metadata_ops {
+            match op {
+                EngineOp::RefreshBaseline {
+                    rel_path,
+                    local_size,
+                    local_mtime,
+                    remote_size,
+                    remote_mtime_ms,
+                    remote_etag,
+                } => {
+                    upsert_synced_state(
+                        &conn,
+                        &pair_id_w,
+                        &rel_path,
+                        local_size,
+                        local_mtime,
+                        remote_size,
+                        remote_mtime_ms,
+                        remote_etag.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                EngineOp::PruneBaseline { rel_path } => {
+                    delete_file_state(&conn, &pair_id_w, &rel_path).map_err(|e| e.to_string())?;
+                }
+                _ => {}
+            }
+        }
+        for item in executed {
+            match item {
+                ExecutedEngineOp::Uploaded {
+                    rel_path,
+                    local_size,
+                    local_mtime,
+                    remote_size,
+                    remote_mtime_ms,
+                    remote_etag,
+                    ..
+                }
+                | ExecutedEngineOp::Downloaded {
+                    rel_path,
+                    local_size,
+                    local_mtime,
+                    remote_size,
+                    remote_mtime_ms,
+                    remote_etag,
+                    ..
+                }
+                | ExecutedEngineOp::ConflictResolved {
+                    rel_path,
+                    local_size,
+                    local_mtime,
+                    remote_size,
+                    remote_mtime_ms,
+                    remote_etag,
+                    ..
+                } => {
+                    upsert_synced_state(
+                        &conn,
+                        &pair_id_w,
+                        &rel_path,
+                        local_size,
+                        local_mtime,
+                        remote_size,
+                        remote_mtime_ms,
+                        remote_etag.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                ExecutedEngineOp::DeletedLocal { rel_path }
+                | ExecutedEngineOp::DeletedRemote { rel_path } => {
+                    delete_file_state(&conn, &pair_id_w, &rel_path).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("DB write task panicked: {e}"))??;
+
+    report.uploaded = uploaded;
+    report.downloaded = downloaded;
+    report.deleted_local = deleted_local;
+    report.deleted_remote = deleted_remote;
+    report.conflicts = conflicts;
+    report.bytes_transferred = bytes_transferred;
+
+    info!(
+        pair = %pair.name,
+        uploaded = report.uploaded,
+        downloaded = report.downloaded,
+        deleted_local = report.deleted_local,
+        deleted_remote = report.deleted_remote,
+        conflicts = report.conflicts,
+        skipped = report.skipped,
+        "Unified sync run complete"
+    );
+
+    Ok(report)
+}
+
+async fn plan_pair_ops(
+    db_path: &Path,
+    pair: &SyncPair,
+    read_only_db: bool,
+) -> Result<PlannedPair, String> {
     let mut report = SyncReport {
         pair_id: pair.id.clone(),
         pair_name: pair.name.clone(),
         ..Default::default()
     };
+
+    let src_driver: Arc<Box<dyn StorageDriver>> = Arc::new(build_driver(&pair.source)?);
+    let dst_driver: Arc<Box<dyn StorageDriver>> = Arc::new(build_driver(&pair.target)?);
 
     if !pair.source.is_ready() || !pair.target.is_ready() {
         let msg = format!(
@@ -176,11 +400,14 @@ pub async fn run_sync_pair_async_with_progress(
         warn!("{msg}");
         report.paused_reason = Some(msg.clone());
         report.warnings.push(msg);
-        return Ok(report);
+        return Ok(PlannedPair {
+            src_driver,
+            dst_driver,
+            metadata_ops: Vec::new(),
+            transfer_ops: Vec::new(),
+            report,
+        });
     }
-
-    let src_driver: Arc<Box<dyn StorageDriver>> = Arc::new(build_driver(&pair.source)?);
-    let dst_driver: Arc<Box<dyn StorageDriver>> = Arc::new(build_driver(&pair.target)?);
 
     src_driver.check_ready().await?;
     dst_driver.check_ready().await?;
@@ -202,6 +429,9 @@ pub async fn run_sync_pair_async_with_progress(
     let db_path_c = db_path.to_path_buf();
     let pair_id_c = pair.id.clone();
     let baselines = tokio::task::spawn_blocking(move || {
+        if read_only_db && !db_path_c.exists() {
+            return Ok(HashMap::new());
+        }
         let conn = open_state_db(&db_path_c).map_err(|e| e.to_string())?;
         load_pair_file_states(&conn, &pair_id_c).map_err(|e| e.to_string())
     })
@@ -257,8 +487,9 @@ pub async fn run_sync_pair_async_with_progress(
                                 src_existing: Some(s.clone()),
                             });
                         } else if d_mod && s_mod {
-                            let conflict_rel =
-                                conflict_path_for(Path::new(&rel), now).to_string_lossy().into_owned();
+                            let conflict_rel = conflict_path_for(Path::new(&rel), now)
+                                .to_string_lossy()
+                                .into_owned();
                             ops.push(EngineOp::ConflictCopyAndSync {
                                 rel_path: rel,
                                 winner_is_src: false,
@@ -271,8 +502,9 @@ pub async fn run_sync_pair_async_with_progress(
                         }
                     }
                     (SyncDirection::DownloadOnly, None) => {
-                        let conflict_rel =
-                            conflict_path_for(Path::new(&rel), now).to_string_lossy().into_owned();
+                        let conflict_rel = conflict_path_for(Path::new(&rel), now)
+                            .to_string_lossy()
+                            .into_owned();
                         ops.push(EngineOp::ConflictCopyAndSync {
                             rel_path: rel,
                             winner_is_src: false,
@@ -437,145 +669,13 @@ pub async fn run_sync_pair_async_with_progress(
         }
     }
 
-    let executed = execute_transfer_ops(
-        &pair.id,
-        transfer_ops,
+    Ok(PlannedPair {
         src_driver,
         dst_driver,
-        pool.clone(),
-        progress_tx,
-    )
-    .await?;
-
-    let db_path_w = db_path.to_path_buf();
-    let pair_id_w = pair.id.clone();
-    let mut uploaded = 0usize;
-    let mut downloaded = 0usize;
-    let mut deleted_local = 0usize;
-    let mut deleted_remote = 0usize;
-    let mut conflicts = 0usize;
-    let mut bytes_transferred = 0u64;
-
-    for item in &executed {
-        match item {
-            ExecutedEngineOp::Uploaded { bytes, .. } => {
-                uploaded += 1;
-                bytes_transferred += *bytes;
-            }
-            ExecutedEngineOp::Downloaded { bytes, .. } => {
-                downloaded += 1;
-                bytes_transferred += *bytes;
-            }
-            ExecutedEngineOp::ConflictResolved { bytes, .. } => {
-                conflicts += 1;
-                bytes_transferred += *bytes;
-            }
-            ExecutedEngineOp::DeletedLocal { .. } => deleted_local += 1,
-            ExecutedEngineOp::DeletedRemote { .. } => deleted_remote += 1,
-        }
-    }
-
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let conn = open_state_db(&db_path_w).map_err(|e| e.to_string())?;
-        for op in metadata_ops {
-            match op {
-                EngineOp::RefreshBaseline {
-                    rel_path,
-                    local_size,
-                    local_mtime,
-                    remote_size,
-                    remote_mtime_ms,
-                    remote_etag,
-                } => {
-                    upsert_synced_state(
-                        &conn,
-                        &pair_id_w,
-                        &rel_path,
-                        local_size,
-                        local_mtime,
-                        remote_size,
-                        remote_mtime_ms,
-                        remote_etag.as_deref(),
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                EngineOp::PruneBaseline { rel_path } => {
-                    delete_file_state(&conn, &pair_id_w, &rel_path).map_err(|e| e.to_string())?;
-                }
-                _ => {}
-            }
-        }
-        for item in executed {
-            match item {
-                ExecutedEngineOp::Uploaded {
-                    rel_path,
-                    local_size,
-                    local_mtime,
-                    remote_size,
-                    remote_mtime_ms,
-                    remote_etag,
-                    ..
-                }
-                | ExecutedEngineOp::Downloaded {
-                    rel_path,
-                    local_size,
-                    local_mtime,
-                    remote_size,
-                    remote_mtime_ms,
-                    remote_etag,
-                    ..
-                }
-                | ExecutedEngineOp::ConflictResolved {
-                    rel_path,
-                    local_size,
-                    local_mtime,
-                    remote_size,
-                    remote_mtime_ms,
-                    remote_etag,
-                    ..
-                } => {
-                    upsert_synced_state(
-                        &conn,
-                        &pair_id_w,
-                        &rel_path,
-                        local_size,
-                        local_mtime,
-                        remote_size,
-                        remote_mtime_ms,
-                        remote_etag.as_deref(),
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                ExecutedEngineOp::DeletedLocal { rel_path }
-                | ExecutedEngineOp::DeletedRemote { rel_path } => {
-                    delete_file_state(&conn, &pair_id_w, &rel_path).map_err(|e| e.to_string())?;
-                }
-            }
-        }
-        Ok(())
+        metadata_ops,
+        transfer_ops,
+        report,
     })
-    .await
-    .map_err(|e| format!("DB write task panicked: {e}"))??;
-
-    report.uploaded = uploaded;
-    report.downloaded = downloaded;
-    report.deleted_local = deleted_local;
-    report.deleted_remote = deleted_remote;
-    report.conflicts = conflicts;
-    report.bytes_transferred = bytes_transferred;
-
-    info!(
-        pair = %pair.name,
-        uploaded = report.uploaded,
-        downloaded = report.downloaded,
-        deleted_local = report.deleted_local,
-        deleted_remote = report.deleted_remote,
-        conflicts = report.conflicts,
-        skipped = report.skipped,
-        "Unified sync run complete"
-    );
-
-    Ok(report)
 }
 
 async fn execute_transfer_ops(
@@ -903,6 +1003,39 @@ mod tests {
         };
         let err = run_sync_pair(&db, &dbx_pair, &RamBudget::default()).unwrap_err();
         assert!(err.contains("Dropbox driver not yet configured"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_preview_sync_pair_is_read_only() {
+        let root = std::env::temp_dir().join(format!("syncbear-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let db = root.join("state.db");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("to_upload.txt"), b"hello").unwrap();
+        std::fs::write(dst.join("to_download.txt"), b"world").unwrap();
+
+        let pair = SyncPair {
+            id: "prev-1".into(),
+            name: "Preview Pair".into(),
+            enabled: true,
+            direction: SyncDirection::Bidirectional,
+            source: Endpoint::Local { path: src.clone() },
+            target: Endpoint::Local { path: dst.clone() },
+            db_path_override: None,
+            ignore_patterns: vec![],
+        };
+
+        let preview = preview_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
+        assert_eq!(preview.uploads, vec!["to_upload.txt"]);
+        assert_eq!(preview.downloads, vec!["to_download.txt"]);
+        assert!(!dst.join("to_upload.txt").exists());
+        assert!(!src.join("to_download.txt").exists());
+        assert!(!db.exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }
