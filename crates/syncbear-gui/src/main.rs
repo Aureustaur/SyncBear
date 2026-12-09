@@ -48,6 +48,9 @@ struct SyncBearGui {
     nc_password: String,
     gdrive_folder_id: String,
     gdrive_token: String,
+    gdrive_client_id: String,
+    gdrive_client_secret: String,
+    last_auth_seq: u64,
     db_input: String,
     pool_mb_input: String,
     workers_input: String,
@@ -113,6 +116,9 @@ impl SyncBearGui {
             nc_password: String::new(),
             gdrive_folder_id: String::new(),
             gdrive_token: String::new(),
+            gdrive_client_id: String::new(),
+            gdrive_client_secret: String::new(),
+            last_auth_seq: 0,
             runner,
             tray_rx,
             tray_handle,
@@ -844,6 +850,24 @@ impl SyncBearGui {
                                     .desired_width(300.0),
                             );
                             ui.end_row();
+
+                            ui.label("Browser login:");
+                            if ui
+                                .add_enabled(
+                                    !snapshot.auth_in_progress,
+                                    egui::Button::new(if snapshot.auth_in_progress {
+                                        "Waiting for browser sign-in..."
+                                    } else {
+                                        "Sign in via Browser (Login Flow v2)"
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                let _ = self.runner.cmd_tx.send(RunnerCommand::NextcloudLoginV2 {
+                                    base_url: self.nc_url.clone(),
+                                });
+                            }
+                            ui.end_row();
                         } else if self.target_kind == 2 {
                             ui.label("Folder ID (optional):");
                             ui.add(
@@ -858,6 +882,46 @@ impl SyncBearGui {
                                     .password(true)
                                     .desired_width(300.0),
                             );
+                            ui.end_row();
+
+                            ui.label("OAuth Client ID:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.gdrive_client_id)
+                                    .desired_width(300.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Client Secret (opt):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.gdrive_client_secret)
+                                    .password(true)
+                                    .desired_width(300.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Browser login:");
+                            if ui
+                                .add_enabled(
+                                    !snapshot.auth_in_progress,
+                                    egui::Button::new(if snapshot.auth_in_progress {
+                                        "Waiting for Google OAuth..."
+                                    } else {
+                                        "Sign in with Google (OAuth2)"
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                let secret = if self.gdrive_client_secret.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(self.gdrive_client_secret.trim().to_string())
+                                };
+                                let _ = self.runner.cmd_tx.send(RunnerCommand::GoogleDriveOAuth {
+                                    client_id: self.gdrive_client_id.trim().to_string(),
+                                    client_secret: secret,
+                                    account_label: None,
+                                });
+                            }
                             ui.end_row();
                         }
 
@@ -930,6 +994,14 @@ impl SyncBearGui {
                         self.show_wizard = false;
                     }
                 });
+
+                if let Some(res) = &snapshot.auth_result {
+                    ui.add_space(4.0);
+                    match res {
+                        Ok(msg) => ui.colored_label(self.applied_theme.success, msg),
+                        Err(err) => ui.colored_label(self.applied_theme.danger, err),
+                    };
+                }
 
                 if let Some(res) = &snapshot.test_connection_result {
                     ui.add_space(4.0);
@@ -1038,6 +1110,15 @@ impl eframe::App for SyncBearGui {
         if self.cfg.theme_mode != self.last_theme_mode {
             self.applied_theme = apply_theme(&ctx, self.cfg.theme_mode, &self.sys_theme);
             self.last_theme_mode = self.cfg.theme_mode;
+        }
+
+        if snapshot.auth_seq != self.last_auth_seq {
+            self.last_auth_seq = snapshot.auth_seq;
+            if let Some((server, user)) = &snapshot.nc_login_info {
+                self.nc_url = server.clone();
+                self.nc_user = user.clone();
+                self.nc_password.clear();
+            }
         }
 
         while let Ok(res) = self.dialog_rx.try_recv() {

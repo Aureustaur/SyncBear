@@ -1,4 +1,4 @@
-use crate::credentials::get_nextcloud_password;
+use crate::credentials::{get_nextcloud_password, set_nextcloud_password};
 use crate::timeparse::parse_rfc2822_to_epoch_ms;
 use crate::{matches_ignore, temp_path_for, BufferPool};
 use bytes::Bytes;
@@ -6,8 +6,9 @@ use futures_util::StreamExt;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, USER_AGENT};
 use reqwest::{Client, Method, StatusCode};
+use serde::Deserialize;
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
@@ -685,6 +686,105 @@ pub fn parse_propfind_xml(xml: &str, dav_prefix: &str) -> Result<Vec<NextcloudEn
     Ok(entries)
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct NextcloudLoginPoll {
+    pub token: String,
+    pub endpoint: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NextcloudLoginInit {
+    pub login: String,
+    pub poll: NextcloudLoginPoll,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NextcloudLoginResult {
+    pub server: String,
+    pub login_name: String,
+    pub app_password: String,
+}
+
+pub async fn start_login_flow_v2(base_url: &str) -> Result<NextcloudLoginInit, String> {
+    let clean_base = base_url.trim().trim_end_matches('/');
+    if clean_base.is_empty() {
+        return Err("Nextcloud URL cannot be empty".into());
+    }
+    let http = crate::build_http_client()?;
+    let url = format!("{clean_base}/index.php/login/v2");
+    let resp = http
+        .post(&url)
+        .header(USER_AGENT, "SyncBear/0.1")
+        .send()
+        .await
+        .map_err(|e| format!("Login Flow v2 init failed ({url}): {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Login Flow v2 init returned HTTP {} from {url}",
+            resp.status()
+        ));
+    }
+    resp.json::<NextcloudLoginInit>()
+        .await
+        .map_err(|e| format!("Invalid Nextcloud Login Flow v2 response: {e}"))
+}
+
+pub async fn poll_login_flow_v2(
+    base_url: &str,
+    init: &NextcloudLoginInit,
+    timeout: Duration,
+) -> Result<NextcloudLoginResult, String> {
+    let http = crate::build_http_client()?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("token", &init.poll.token)
+        .finish();
+
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("Timed out waiting for Nextcloud browser sign-in".into());
+        }
+        let resp = http
+            .post(&init.poll.endpoint)
+            .header(USER_AGENT, "SyncBear/0.1")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body.clone())
+            .send()
+            .await
+            .map_err(|e| format!("Login Flow v2 poll failed: {e}"))?;
+
+        if resp.status().is_success() {
+            let res: NextcloudLoginResult = resp
+                .json()
+                .await
+                .map_err(|e| format!("Invalid Nextcloud login result JSON: {e}"))?;
+            let _ = set_nextcloud_password(&res.server, &res.login_name, &res.app_password);
+            if res.server.trim_end_matches('/') != base_url.trim().trim_end_matches('/') {
+                let _ = set_nextcloud_password(base_url, &res.login_name, &res.app_password);
+            }
+            return Ok(res);
+        }
+        if resp.status() != StatusCode::NOT_FOUND {
+            return Err(format!(
+                "Login Flow v2 poll returned HTTP {}",
+                resp.status()
+            ));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+pub async fn login_flow_v2_interactive(
+    base_url: &str,
+    timeout: Duration,
+) -> Result<NextcloudLoginResult, String> {
+    let init = start_login_flow_v2(base_url).await?;
+    webbrowser::open(&init.login)
+        .map_err(|e| format!("Could not open browser for {}: {e}", init.login))?;
+    poll_login_flow_v2(base_url, &init, timeout).await
+}
+
 fn href_to_rel_path(raw_href: &str, dav_prefix: &str) -> Option<String> {
     let path_only = if raw_href.starts_with("http://") || raw_href.starts_with("https://") {
         Url::parse(raw_href).ok()?.path().to_string()
@@ -776,5 +876,28 @@ mod tests {
         assert_eq!(parsed[2].size, 42);
         assert_eq!(parsed[2].mtime_ms, 1_700_000_000_000);
         assert_eq!(parsed[2].etag.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn test_parse_login_flow_v2_json() {
+        let init_json = r#"{
+            "poll": {
+                "token": "tok123",
+                "endpoint": "https://cloud.example.com/login/v2/poll"
+            },
+            "login": "https://cloud.example.com/login/v2/flow/abc"
+        }"#;
+        let init: NextcloudLoginInit = serde_json::from_str(init_json).unwrap();
+        assert_eq!(init.poll.token, "tok123");
+        assert_eq!(init.login, "https://cloud.example.com/login/v2/flow/abc");
+
+        let res_json = r#"{
+            "server": "https://cloud.example.com",
+            "loginName": "aureus",
+            "appPassword": "generated-app-password"
+        }"#;
+        let res: NextcloudLoginResult = serde_json::from_str(res_json).unwrap();
+        assert_eq!(res.login_name, "aureus");
+        assert_eq!(res.app_password, "generated-app-password");
     }
 }

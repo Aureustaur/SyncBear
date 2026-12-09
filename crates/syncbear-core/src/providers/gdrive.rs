@@ -1,18 +1,26 @@
-use crate::credentials::get_gdrive_token;
+use crate::credentials::{
+    get_gdrive_oauth_client, get_gdrive_refresh_token, get_gdrive_token, set_gdrive_oauth_client,
+    set_gdrive_refresh_token, set_gdrive_token,
+};
 use crate::providers::{FileEntry, StorageDriver};
 use crate::timeparse::parse_rfc3339_to_epoch_ms;
 use crate::{build_http_client, matches_ignore, temp_path_for, BufferPool};
 use async_trait::async_trait;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use bytes::Bytes;
 use futures_util::StreamExt;
+use rand::RngCore;
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION};
 use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use url::Url;
 
@@ -56,6 +64,7 @@ struct DriveUser {
 #[derive(Debug, Deserialize)]
 struct OAuthTokenResponse {
     access_token: String,
+    refresh_token: Option<String>,
 }
 
 #[derive(Clone)]
@@ -116,24 +125,22 @@ impl GoogleDriveDriver {
     }
 
     async fn try_refresh_oauth_token(&self) -> Result<Option<String>, String> {
-        let Ok(refresh_token) = std::env::var("SYNCBEAR_GDRIVE_REFRESH_TOKEN") else {
+        let Some(refresh_token) = get_gdrive_refresh_token(self.account_label.as_deref()) else {
             return Ok(None);
         };
-        let Ok(client_id) = std::env::var("SYNCBEAR_GDRIVE_CLIENT_ID") else {
+        let Some((client_id, client_secret)) = get_gdrive_oauth_client(self.account_label.as_deref()) else {
             return Ok(None);
         };
-        let Ok(client_secret) = std::env::var("SYNCBEAR_GDRIVE_CLIENT_SECRET") else {
-            return Ok(None);
+        let form_body = {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("client_id", &client_id)
+                .append_pair("refresh_token", &refresh_token)
+                .append_pair("grant_type", "refresh_token");
+            if let Some(sec) = client_secret.as_deref().filter(|s| !s.is_empty()) {
+                ser.append_pair("client_secret", sec);
+            }
+            ser.finish()
         };
-        if refresh_token.is_empty() || client_id.is_empty() || client_secret.is_empty() {
-            return Ok(None);
-        }
-        let form_body = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("client_id", &client_id)
-            .append_pair("client_secret", &client_secret)
-            .append_pair("refresh_token", &refresh_token)
-            .append_pair("grant_type", "refresh_token")
-            .finish();
         let resp = self
             .http
             .post("https://oauth2.googleapis.com/token")
@@ -152,6 +159,10 @@ impl GoogleDriveDriver {
             .json()
             .await
             .map_err(|e| format!("Invalid OAuth token response: {e}"))?;
+        let _ = set_gdrive_token(self.account_label.as_deref(), &parsed.access_token);
+        if let Some(rt) = parsed.refresh_token.as_deref() {
+            let _ = set_gdrive_refresh_token(self.account_label.as_deref(), rt);
+        }
         Ok(Some(parsed.access_token))
     }
 
@@ -793,6 +804,159 @@ fn normalize_path(raw: &str) -> String {
         .join("/")
 }
 
+/// Generate a `(code_verifier, S256_code_challenge)` pair for OAuth2 PKCE.
+pub fn generate_pkce_pair() -> (String, String) {
+    let mut raw = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let verifier = URL_SAFE_NO_PAD.encode(raw);
+    let digest = Sha256::digest(verifier.as_bytes());
+    let challenge = URL_SAFE_NO_PAD.encode(digest);
+    (verifier, challenge)
+}
+
+/// Extract authorization `code` from an HTTP request line `GET /?code=...&state=... HTTP/1.1`.
+pub fn extract_oauth_callback_code(
+    request_line: &str,
+    expected_state: &str,
+) -> Result<String, String> {
+    let target = request_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| "Malformed OAuth callback HTTP request".to_string())?;
+    let parsed = Url::parse(&format!("http://127.0.0.1{target}"))
+        .map_err(|e| format!("Invalid OAuth callback URL: {e}"))?;
+    let mut code: Option<String> = None;
+    let mut state: Option<String> = None;
+    let mut error: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "code" => code = Some(v.into_owned()),
+            "state" => state = Some(v.into_owned()),
+            "error" => error = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    if let Some(err) = error {
+        return Err(format!("Google OAuth returned error: {err}"));
+    }
+    if state.as_deref() != Some(expected_state) {
+        return Err("Google OAuth state mismatch".into());
+    }
+    code.filter(|c| !c.is_empty())
+        .ok_or_else(|| "Google OAuth callback missing authorization code".to_string())
+}
+
+/// Run an interactive Google Drive OAuth2 PKCE loopback sign-in and persist tokens in Secret Service.
+pub async fn oauth2_loopback_sign_in(
+    client_id: &str,
+    client_secret: Option<&str>,
+    account_label: Option<&str>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let clean_id = client_id.trim();
+    if clean_id.is_empty() {
+        return Err("Google OAuth Client ID is required".into());
+    }
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("Failed binding loopback OAuth listener: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| e.to_string())?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{port}");
+
+    let (verifier, challenge) = generate_pkce_pair();
+    let mut state_bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut state_bytes);
+    let state = URL_SAFE_NO_PAD.encode(state_bytes);
+
+    let auth_url = Url::parse_with_params(
+        "https://accounts.google.com/o/oauth2/v2/auth",
+        &[
+            ("client_id", clean_id),
+            ("redirect_uri", redirect_uri.as_str()),
+            ("response_type", "code"),
+            ("scope", "https://www.googleapis.com/auth/drive"),
+            ("access_type", "offline"),
+            ("prompt", "consent"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("state", state.as_str()),
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    webbrowser::open(auth_url.as_str())
+        .map_err(|e| format!("Could not open browser for Google OAuth: {e}"))?;
+
+    let (mut stream, _) = tokio::time::timeout(timeout, listener.accept())
+        .await
+        .map_err(|_| "Timed out waiting for Google OAuth browser callback".to_string())?
+        .map_err(|e| format!("OAuth callback accept failed: {e}"))?;
+
+    let mut reader = BufReader::new(&mut stream);
+    let mut first_line = String::new();
+    reader
+        .read_line(&mut first_line)
+        .await
+        .map_err(|e| format!("Failed reading OAuth callback: {e}"))?;
+
+    let code_res = extract_oauth_callback_code(&first_line, &state);
+    let html = if code_res.is_ok() {
+        "<html><body><h2>SyncBear signed in to Google Drive.</h2><p>You can close this tab.</p></body></html>"
+    } else {
+        "<html><body><h2>SyncBear sign-in failed.</h2><p>Return to SyncBear for details.</p></body></html>"
+    };
+    let http_resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        html.len(),
+        html
+    );
+    let _ = stream.write_all(http_resp.as_bytes()).await;
+    let _ = stream.shutdown().await;
+
+    let code = code_res?;
+    let http = build_http_client()?;
+    let form_body = {
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        ser.append_pair("client_id", clean_id)
+            .append_pair("code", &code)
+            .append_pair("code_verifier", &verifier)
+            .append_pair("grant_type", "authorization_code")
+            .append_pair("redirect_uri", &redirect_uri);
+        if let Some(sec) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+            ser.append_pair("client_secret", sec);
+        }
+        ser.finish()
+    };
+
+    let resp = http
+        .post("https://oauth2.googleapis.com/token")
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(form_body)
+        .send()
+        .await
+        .map_err(|e| format!("Google OAuth token exchange failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Google OAuth token exchange returned HTTP {}",
+            resp.status()
+        ));
+    }
+    let tok: OAuthTokenResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid Google OAuth token JSON: {e}"))?;
+
+    set_gdrive_oauth_client(account_label, clean_id, client_secret)?;
+    set_gdrive_token(account_label, &tok.access_token)?;
+    if let Some(rt) = tok.refresh_token.as_deref() {
+        let _ = set_gdrive_refresh_token(account_label, rt);
+    }
+    Ok("Signed in to Google Drive and stored tokens in Secret Service".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -825,5 +989,26 @@ mod tests {
         assert_eq!(parsed.files.len(), 1);
         assert_eq!(parsed.files[0].id, "abc123");
         assert_eq!(parsed.files[0].size.as_deref(), Some("512"));
+    }
+
+    #[test]
+    fn test_pkce_and_oauth_callback_extraction() {
+        let (verifier, challenge) = generate_pkce_pair();
+        assert!(verifier.len() >= 43);
+        assert!(!challenge.is_empty());
+        assert_ne!(verifier, challenge);
+
+        let code = extract_oauth_callback_code(
+            "GET /?code=authcode123&state=xyz789 HTTP/1.1\r\n",
+            "xyz789",
+        )
+        .unwrap();
+        assert_eq!(code, "authcode123");
+
+        let bad_state = extract_oauth_callback_code(
+            "GET /?code=authcode123&state=wrong HTTP/1.1\r\n",
+            "xyz789",
+        );
+        assert!(bad_state.is_err());
     }
 }

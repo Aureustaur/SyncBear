@@ -69,6 +69,74 @@ pub fn get_gdrive_token(account_label: Option<&str>) -> Result<String, String> {
     })
 }
 
+pub fn set_gdrive_refresh_token(
+    account_label: Option<&str>,
+    refresh_token: &str,
+) -> Result<(), String> {
+    let key = format!("{}:refresh", gdrive_account_key(account_label));
+    let entry = Entry::new(SERVICE_NAME, &key).map_err(|e| format!("keyring init error: {e}"))?;
+    entry
+        .set_password(refresh_token)
+        .map_err(|e| format!("keyring store failed for {key}: {e}"))
+}
+
+pub fn get_gdrive_refresh_token(account_label: Option<&str>) -> Option<String> {
+    if let Ok(tok) = std::env::var("SYNCBEAR_GDRIVE_REFRESH_TOKEN") {
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    let key = format!("{}:refresh", gdrive_account_key(account_label));
+    Entry::new(SERVICE_NAME, &key)
+        .ok()
+        .and_then(|e| e.get_password().ok())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn set_gdrive_oauth_client(
+    account_label: Option<&str>,
+    client_id: &str,
+    client_secret: Option<&str>,
+) -> Result<(), String> {
+    let id_key = format!("{}:client_id", gdrive_account_key(account_label));
+    let entry = Entry::new(SERVICE_NAME, &id_key).map_err(|e| format!("keyring init error: {e}"))?;
+    entry
+        .set_password(client_id)
+        .map_err(|e| format!("keyring store failed for {id_key}: {e}"))?;
+    if let Some(secret) = client_secret.filter(|s| !s.is_empty()) {
+        let sec_key = format!("{}:client_secret", gdrive_account_key(account_label));
+        let sec_entry =
+            Entry::new(SERVICE_NAME, &sec_key).map_err(|e| format!("keyring init error: {e}"))?;
+        sec_entry
+            .set_password(secret)
+            .map_err(|e| format!("keyring store failed for {sec_key}: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn get_gdrive_oauth_client(account_label: Option<&str>) -> Option<(String, Option<String>)> {
+    let env_id = std::env::var("SYNCBEAR_GDRIVE_CLIENT_ID")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let env_sec = std::env::var("SYNCBEAR_GDRIVE_CLIENT_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty());
+    if let Some(id) = env_id {
+        return Some((id, env_sec));
+    }
+    let id_key = format!("{}:client_id", gdrive_account_key(account_label));
+    let id = Entry::new(SERVICE_NAME, &id_key)
+        .ok()
+        .and_then(|e| e.get_password().ok())
+        .filter(|s| !s.is_empty())?;
+    let sec_key = format!("{}:client_secret", gdrive_account_key(account_label));
+    let sec = Entry::new(SERVICE_NAME, &sec_key)
+        .ok()
+        .and_then(|e| e.get_password().ok())
+        .filter(|s| !s.is_empty());
+    Some((id, sec))
+}
+
 pub fn get_dropbox_token(account_label: Option<&str>) -> Option<String> {
     if let Ok(tok) = std::env::var("SYNCBEAR_DROPBOX_TOKEN") {
         if !tok.is_empty() {

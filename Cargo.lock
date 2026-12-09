@@ -4173,6 +4173,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "syncbear-core",
+ "tokio",
 ]
 
 [[package]]
@@ -4180,6 +4181,7 @@ name = "syncbear-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "bytes",
  "dirs",
  "futures-util",
@@ -4187,14 +4189,17 @@ dependencies = [
  "notify",
  "percent-encoding",
  "quick-xml",
+ "rand",
  "reqwest",
  "rusqlite",
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tracing",
  "url",
+ "webbrowser",
 ]
 
 [[package]]

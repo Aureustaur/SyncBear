@@ -2,8 +2,8 @@ use eframe::egui;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use syncbear_core::providers::gdrive::GoogleDriveDriver;
-use syncbear_core::providers::nextcloud::NextcloudClient;
+use syncbear_core::providers::gdrive::{oauth2_loopback_sign_in, GoogleDriveDriver};
+use syncbear_core::providers::nextcloud::{login_flow_v2_interactive, NextcloudClient};
 use syncbear_core::providers::StorageDriver;
 use syncbear_core::timeparse::format_utc_compact;
 use syncbear_core::{
@@ -63,6 +63,10 @@ pub struct RunnerSnapshot {
     pub test_connection_result: Option<Result<String, String>>,
     pub testing_connection: bool,
     pub remote_browse: RemoteBrowseState,
+    pub auth_in_progress: bool,
+    pub auth_seq: u64,
+    pub auth_result: Option<Result<String, String>>,
+    pub nc_login_info: Option<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -82,6 +86,14 @@ pub enum RunnerCommand {
         rel_dir: String,
         nc_password: Option<String>,
         gdrive_token: Option<String>,
+    },
+    NextcloudLoginV2 {
+        base_url: String,
+    },
+    GoogleDriveOAuth {
+        client_id: String,
+        client_secret: Option<String>,
+        account_label: Option<String>,
     },
     Shutdown,
 }
@@ -227,6 +239,64 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                                 s.remote_browse.error = Some(err);
                                             }
                                         }
+                                    });
+                                    ctx.request_repaint();
+                                }
+                                Some(RunnerCommand::NextcloudLoginV2 { base_url }) => {
+                                    status_tx.send_modify(|s| {
+                                        s.auth_in_progress = true;
+                                        s.auth_result = None;
+                                    });
+                                    ctx.request_repaint();
+
+                                    let res = login_flow_v2_interactive(
+                                        &base_url,
+                                        Duration::from_secs(180),
+                                    )
+                                    .await;
+                                    status_tx.send_modify(|s| {
+                                        s.auth_in_progress = false;
+                                        s.auth_seq += 1;
+                                        match res {
+                                            Ok(info) => {
+                                                s.nc_login_info = Some((
+                                                    info.server.clone(),
+                                                    info.login_name.clone(),
+                                                ));
+                                                s.auth_result = Some(Ok(format!(
+                                                    "Signed in as '{}' (app password stored in keyring)",
+                                                    info.login_name
+                                                )));
+                                            }
+                                            Err(err) => {
+                                                s.auth_result = Some(Err(err));
+                                            }
+                                        }
+                                    });
+                                    ctx.request_repaint();
+                                }
+                                Some(RunnerCommand::GoogleDriveOAuth {
+                                    client_id,
+                                    client_secret,
+                                    account_label,
+                                }) => {
+                                    status_tx.send_modify(|s| {
+                                        s.auth_in_progress = true;
+                                        s.auth_result = None;
+                                    });
+                                    ctx.request_repaint();
+
+                                    let res = oauth2_loopback_sign_in(
+                                        &client_id,
+                                        client_secret.as_deref(),
+                                        account_label.as_deref(),
+                                        Duration::from_secs(180),
+                                    )
+                                    .await;
+                                    status_tx.send_modify(|s| {
+                                        s.auth_in_progress = false;
+                                        s.auth_seq += 1;
+                                        s.auth_result = Some(res);
                                     });
                                     ctx.request_repaint();
                                 }

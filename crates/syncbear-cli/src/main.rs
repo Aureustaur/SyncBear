@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::io::{self, Write};
 use std::path::PathBuf;
+use syncbear_core::providers::nextcloud::login_flow_v2_interactive;
 use syncbear_core::{
     credentials, expand_tilde, install_autostart_service, is_autostart_installed, open_state_db,
     remove_autostart_service, run_sync_pair, systemd_unit_path, AppConfig, Endpoint, RamBudget,
@@ -118,17 +119,39 @@ fn run_wizard(force_advanced: bool) {
             path: expand_tilde(&PathBuf::from(prompt_line("Secondary local path", "/tmp/syncbear-target"))),
         },
         _ => {
-            let base_url = prompt_line("Nextcloud URL", "https://cloud.example.com");
+            let mut base_url = prompt_line("Nextcloud URL", "https://cloud.example.com");
             let remote_path = prompt_line("Remote folder path", "/SyncBear");
-            let username = prompt_line("Username", "aureus");
-            let pw = prompt_line(
-                "Nextcloud app password (saved in Secret Service; leave blank to use SYNCBEAR_NC_PASSWORD)",
-                "",
-            );
-            if !pw.is_empty() {
-                match credentials::set_nextcloud_password(&base_url, &username, &pw) {
-                    Ok(()) => println!("Saved Nextcloud password in Secret Service keyring."),
-                    Err(e) => eprintln!("Warning: could not store password in keyring: {e}"),
+            let mut username = prompt_line("Username", "aureus");
+            if prompt_bool("Sign in via browser (Nextcloud Login Flow v2)?", false) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime");
+                match rt.block_on(login_flow_v2_interactive(
+                    &base_url,
+                    std::time::Duration::from_secs(180),
+                )) {
+                    Ok(res) => {
+                        base_url = res.server;
+                        username = res.login_name;
+                        println!(
+                            "Signed in as '{username}'; app password saved in Secret Service keyring."
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("Browser login failed: {err}");
+                    }
+                }
+            } else {
+                let pw = prompt_line(
+                    "Nextcloud app password (saved in Secret Service; leave blank to use SYNCBEAR_NC_PASSWORD)",
+                    "",
+                );
+                if !pw.is_empty() {
+                    match credentials::set_nextcloud_password(&base_url, &username, &pw) {
+                        Ok(()) => println!("Saved Nextcloud password in Secret Service keyring."),
+                        Err(e) => eprintln!("Warning: could not store password in keyring: {e}"),
+                    }
                 }
             }
             Endpoint::Nextcloud {
