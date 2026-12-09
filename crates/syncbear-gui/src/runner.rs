@@ -181,7 +181,9 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                 let mut ticker = tokio::time::interval(Duration::from_secs(5));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 ticker.tick().await;
+                const WATCH_ECHO_COOLDOWN: Duration = Duration::from_secs(4);
                 let mut last_run_by_pair: HashMap<String, Instant> = HashMap::new();
+                let mut last_finish_by_pair: HashMap<String, Instant> = HashMap::new();
 
                 loop {
                     tokio::select! {
@@ -205,15 +207,20 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                 for pair in due_pairs {
                                     last_run_by_pair.insert(pair.id.clone(), Instant::now());
                                     execute_pair_with_status(&cfg_snap, &pair, &status_tx, &ctx).await;
+                                    last_finish_by_pair.insert(pair.id.clone(), Instant::now());
                                 }
                             }
                         }
                         maybe_dirty = watch_rx.recv() => {
                             if let Some(pair_id) = maybe_dirty {
                                 let paused = status_tx.borrow().global_paused;
-                                if !paused {
+                                let recently_synced = last_finish_by_pair
+                                    .get(&pair_id)
+                                    .is_some_and(|fin| Instant::now().duration_since(*fin) < WATCH_ECHO_COOLDOWN);
+                                if !paused && !recently_synced {
                                     last_run_by_pair.insert(pair_id.clone(), Instant::now());
                                     run_single_pair_by_id(&cfg_clone, &pair_id, &status_tx, &ctx).await;
+                                    last_finish_by_pair.insert(pair_id, Instant::now());
                                 }
                             }
                         }
@@ -221,17 +228,28 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                             match cmd {
                                 Some(RunnerCommand::SyncAll) => {
                                     let now = Instant::now();
-                                    {
+                                    let enabled_ids: Vec<String> = {
                                         let cfg_snap = cfg_clone.read().expect("cfg lock");
-                                        for p in cfg_snap.pairs.iter().filter(|p| p.enabled) {
-                                            last_run_by_pair.insert(p.id.clone(), now);
-                                        }
+                                        cfg_snap
+                                            .pairs
+                                            .iter()
+                                            .filter(|p| p.enabled)
+                                            .map(|p| p.id.clone())
+                                            .collect()
+                                    };
+                                    for id in &enabled_ids {
+                                        last_run_by_pair.insert(id.clone(), now);
                                     }
                                     run_all_pairs(&cfg_clone, &status_tx, &ctx).await;
+                                    let fin = Instant::now();
+                                    for id in enabled_ids {
+                                        last_finish_by_pair.insert(id, fin);
+                                    }
                                 }
                                 Some(RunnerCommand::SyncPair(pair_id)) => {
                                     last_run_by_pair.insert(pair_id.clone(), Instant::now());
                                     run_single_pair_by_id(&cfg_clone, &pair_id, &status_tx, &ctx).await;
+                                    last_finish_by_pair.insert(pair_id, Instant::now());
                                 }
                                 Some(RunnerCommand::PreviewPair(pair_id)) => {
                                     let (db_path, guard, pair_opt) = {

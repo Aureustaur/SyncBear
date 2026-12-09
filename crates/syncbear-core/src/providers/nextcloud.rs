@@ -872,8 +872,16 @@ fn href_to_rel_path(raw_href: &str, dav_prefix: &str) -> Option<String> {
     if trimmed_href == trimmed_prefix {
         return Some(String::new());
     }
-    let rest = trimmed_href.strip_prefix(trimmed_prefix)?;
+    let rest = if trimmed_prefix.is_empty() {
+        trimmed_href.trim_start_matches('/')
+    } else {
+        let boundary = format!("{trimmed_prefix}/");
+        trimmed_href.strip_prefix(&boundary)?
+    };
     let rel = rest.trim_start_matches('/').to_string();
+    if rel.split('/').any(|seg| seg == "..") || rel.contains('\\') {
+        return None;
+    }
     Some(rel)
 }
 
@@ -1018,5 +1026,13 @@ mod tests {
         assert_eq!(entries[1].rel_path, "Budget Final.xlsx");
         assert_eq!(entries[1].size, 1024);
         assert_eq!(entries[1].etag.as_deref(), Some("wd-etag"));
+
+        // Sibling prefix and traversal paths must be rejected cleanly.
+        assert_eq!(href_to_rel_path("/shares/TeamDocs2/foo.txt", "/shares/TeamDocs"), None);
+        assert_eq!(href_to_rel_path("/shares/TeamDocs/../secret.txt", "/shares/TeamDocs"), None);
+        assert_eq!(
+            href_to_rel_path("/shares/TeamDocs/sub/file.txt", "/shares/TeamDocs").as_deref(),
+            Some("sub/file.txt")
+        );
     }
 }

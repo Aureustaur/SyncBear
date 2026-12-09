@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-09
+
+### Security & Stability
+
+- **Path Traversal Prevention (`syncbear-core`):** Added `safe_join_rel` across `engine.rs` and `LocalFsDriver` plus strict `/` boundary checks (and `..`/`\` rejection) in Nextcloud/WebDAV `href_to_rel_path`.
+- **OAuth & Unicode Protocol Hardening:** Automatically clears and refreshes expired Google Drive OAuth2 tokens on `401 Unauthorized`; escapes non-ASCII code points (`\uXXXX`) in Dropbox `Dropbox-API-Arg` headers and fixes Unicode-safe prefix stripping without raw byte-slice panics.
+- **Engine Reliability:** Added atomic sequence counters to `syncbear-stage-*` staging files for concurrent cloud-to-cloud transfers, and persisted completed SQLite baselines before surfacing partial-batch transfer errors.
+- **Correct Ignore Matching & Safe Config Recovery:** Fixed plain `matches_ignore` patterns to match whole `/` segments instead of arbitrary substrings, and backed up unparseable `config.json` files (`<path>.corrupt-<ts>`) with warnings instead of silently overwriting defaults.
+- **Watcher Echo Cooldown:** Added a 4-second post-sync cooldown in both `syncbear-gui` and `syncbear` daemon mode to suppress redundant `notify` watcher re-runs triggered by SyncBear's own writes.
+- **Cleanup & Cross-Platform Packaging:** Removed the duplicate legacy sync engine in `syncbear-core` (migrating its tests to the unified engine), quoted `ExecStart` in generated systemd user units, gated systemd autostart controls cleanly to Linux builds, and upgraded CI/Release workflows to `actions/checkout@v7` and `actions/cache@v6`.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added

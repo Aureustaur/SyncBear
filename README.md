@@ -5,7 +5,7 @@
 
   **Zero-bloat, strictly RAM-capped local-first file sync in Rust. No account lock-in, no AI, no telemetry.**
 
-  [![Version: v0.1.0](https://img.shields.io/badge/Version-v0.1.0-success.svg)](https://github.com/Aureustaur/SyncBear/releases)
+  [![Version: v0.1.1](https://img.shields.io/badge/Version-v0.1.1-success.svg)](https://github.com/Aureustaur/SyncBear/releases)
   [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
   [![Platform: Linux | macOS | Windows](https://img.shields.io/badge/Platform-Linux_%7C_macOS_%7C_Windows-orange.svg)](#building--testing)
   [![Stack: Rust | egui | SQLite](https://img.shields.io/badge/Stack-Rust_%7C_egui_%7C_SQLite-red.svg)](#architecture)

@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand};
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use syncbear_core::providers::nextcloud::login_flow_v2_interactive;
 use syncbear_core::{
     credentials, expand_tilde, install_autostart_service, is_autostart_installed, open_state_db,
@@ -380,6 +382,8 @@ fn run_daemon(cfg: &AppConfig, interval_secs: u64) {
 
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs.max(5)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        const WATCH_ECHO_COOLDOWN: Duration = Duration::from_secs(4);
+        let mut last_finish_by_pair: HashMap<String, Instant> = HashMap::new();
 
         loop {
             tokio::select! {
@@ -402,24 +406,31 @@ fn run_daemon(cfg: &AppConfig, interval_secs: u64) {
                             Ok(report) => print_report(&report),
                             Err(e) => eprintln!("[{}] daemon sync error: {e}", pair.name),
                         }
+                        last_finish_by_pair.insert(pair.id.clone(), Instant::now());
                     }
                 }
                 maybe_id = watch_rx.recv() => {
-                    if let Some(pair_id) = maybe_id
-                        && let Some(pair) = cfg.pairs.iter().find(|p| p.id == pair_id && p.enabled)
-                    {
-                        let db_path = pair.db_path_override.as_deref().unwrap_or(&cfg.db_path);
-                        match run_sync_pair_async_with_options(
-                            db_path,
-                            pair,
-                            &pool,
-                            &cfg.delete_guard,
-                            None,
-                        )
-                        .await
+                    if let Some(pair_id) = maybe_id {
+                        let recently_synced = last_finish_by_pair
+                            .get(&pair_id)
+                            .is_some_and(|fin| Instant::now().duration_since(*fin) < WATCH_ECHO_COOLDOWN);
+                        if !recently_synced
+                            && let Some(pair) = cfg.pairs.iter().find(|p| p.id == pair_id && p.enabled)
                         {
-                            Ok(report) => print_report(&report),
-                            Err(e) => eprintln!("[{}] watcher sync error: {e}", pair.name),
+                            let db_path = pair.db_path_override.as_deref().unwrap_or(&cfg.db_path);
+                            match run_sync_pair_async_with_options(
+                                db_path,
+                                pair,
+                                &pool,
+                                &cfg.delete_guard,
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(report) => print_report(&report),
+                                Err(e) => eprintln!("[{}] watcher sync error: {e}", pair.name),
+                            }
+                            last_finish_by_pair.insert(pair.id.clone(), Instant::now());
                         }
                     }
                 }

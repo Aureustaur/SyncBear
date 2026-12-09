@@ -291,7 +291,7 @@ pub async fn run_sync_pair_async_with_options(
     }
 
     let move_to_trash = guard.policy == DeletePolicy::MoveToTrash;
-    let executed = execute_transfer_ops(
+    let (executed, op_errors) = execute_transfer_ops(
         &pair.id,
         transfer_ops,
         src_driver,
@@ -300,8 +300,9 @@ pub async fn run_sync_pair_async_with_options(
         move_to_trash,
         progress_tx,
     )
-    .await?;
+    .await;
 
+    let executed_count = executed.len();
     let db_path_w = db_path.to_path_buf();
     let pair_id_w = pair.id.clone();
     let mut uploaded = 0usize;
@@ -411,6 +412,18 @@ pub async fn run_sync_pair_async_with_options(
     })
     .await
     .map_err(|e| format!("DB write task panicked: {e}"))??;
+
+    if !op_errors.is_empty() {
+        for err in &op_errors {
+            warn!(pair = %pair.name, error = %err, "Transfer operation failed");
+        }
+        return Err(format!(
+            "{} transfer(s) succeeded, {} failed: {}",
+            executed_count,
+            op_errors.len(),
+            op_errors.join("; ")
+        ));
+    }
 
     report.uploaded = uploaded;
     report.downloaded = downloaded;
@@ -1031,9 +1044,9 @@ async fn execute_transfer_ops(
     pool: BufferPool,
     move_to_trash: bool,
     progress_tx: Option<mpsc::UnboundedSender<SyncProgress>>,
-) -> Result<Vec<ExecutedEngineOp>, String> {
+) -> (Vec<ExecutedEngineOp>, Vec<String>) {
     if ops.is_empty() {
-        return Ok(Vec::new());
+        return (Vec::new(), Vec::new());
     }
     let files_total = ops.len();
     let bytes_total: u64 = ops
@@ -1244,10 +1257,27 @@ async fn execute_transfer_ops(
     }
 
     let mut out = Vec::with_capacity(join_set.len());
+    let mut errors = Vec::new();
     while let Some(res) = join_set.join_next().await {
-        out.push(res.map_err(|e| format!("sync worker panicked: {e}"))??);
+        match res {
+            Ok(Ok(item)) => out.push(item),
+            Ok(Err(err)) => errors.push(err),
+            Err(join_err) => errors.push(format!("sync worker panicked: {join_err}")),
+        }
     }
-    Ok(out)
+    (out, errors)
+}
+
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_stage_path() -> PathBuf {
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "syncbear-stage-{}-{}-{}.bin",
+        std::process::id(),
+        now_epoch_secs(),
+        seq
+    ))
 }
 
 async fn materialize_from_driver(
@@ -1256,13 +1286,9 @@ async fn materialize_from_driver(
     pool: &BufferPool,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
     if let Some(root) = driver.local_root() {
-        return Ok((root.join(&entry.rel_path), None));
+        return Ok((crate::safe_join_rel(root, &entry.rel_path)?, None));
     }
-    let stage = std::env::temp_dir().join(format!(
-        "syncbear-stage-{}-{}.bin",
-        std::process::id(),
-        now_epoch_secs()
-    ));
+    let stage = next_stage_path();
     driver.download_to_local(entry, &stage, pool).await?;
     Ok((stage.clone(), Some(stage)))
 }
@@ -1276,7 +1302,7 @@ async fn transfer_to_driver(
     pool: &BufferPool,
 ) -> Result<(u64, i64, i64), String> {
     if let Some(root) = dst_local_driver.local_root() {
-        let local_dst = root.join(rel_path);
+        let local_dst = crate::safe_join_rel(root, rel_path)?;
         let bytes = src_remote_driver
             .download_to_local(src_entry, &local_dst, pool)
             .await?;
@@ -1292,11 +1318,7 @@ async fn transfer_to_driver(
         return Ok((bytes, meta.len() as i64, mtime_secs));
     }
 
-    let stage = std::env::temp_dir().join(format!(
-        "syncbear-stage-{}-{}.bin",
-        std::process::id(),
-        now_epoch_secs()
-    ));
+    let stage = next_stage_path();
     let bytes = src_remote_driver
         .download_to_local(src_entry, &stage, pool)
         .await?;
@@ -1575,6 +1597,44 @@ mod tests {
         assert!(r_bulk.paused_reason.is_some());
         assert_eq!(r_bulk.deleted_local, 0);
         assert!(src.join("f1.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_partial_transfer_failure_persists_succeeded_baselines() {
+        let root = std::env::temp_dir().join(format!("syncbear-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let db = root.join("state.db");
+        std::fs::create_dir_all(&src).unwrap();
+        // Create an empty directory at dst/fail.txt so uploading file fail.txt fails on rename.
+        std::fs::create_dir_all(dst.join("fail.txt")).unwrap();
+        std::fs::write(src.join("ok.txt"), b"ok bytes").unwrap();
+        std::fs::write(src.join("fail.txt"), b"will collide with dir").unwrap();
+
+        let pair = SyncPair {
+            id: "partial-1".into(),
+            name: "Partial Pair".into(),
+            enabled: true,
+            direction: SyncDirection::UploadOnly,
+            source: Endpoint::Local { path: src },
+            target: Endpoint::Local { path: dst.clone() },
+            db_path_override: None,
+            ignore_patterns: vec![],
+            excluded_paths: vec![],
+            poll_interval_secs: 60,
+        };
+
+        let err = run_sync_pair(&db, &pair, &RamBudget::default()).unwrap_err();
+        assert!(err.contains("1 transfer(s) succeeded, 1 failed"), "got: {err}");
+        assert_eq!(std::fs::read(dst.join("ok.txt")).unwrap(), b"ok bytes");
+
+        let conn = open_state_db(&db).unwrap();
+        let baselines = load_pair_file_states(&conn, &pair.id).unwrap();
+        assert!(baselines.contains_key("ok.txt"));
+        assert!(!baselines.contains_key("fail.txt"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

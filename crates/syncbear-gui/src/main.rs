@@ -18,9 +18,10 @@ use selective::{
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
+#[cfg(target_os = "linux")]
+use syncbear_core::{install_autostart_service, is_autostart_installed, remove_autostart_service};
 use syncbear_core::{
-    credentials, expand_tilde, install_autostart_service, is_autostart_installed,
-    is_path_excluded, open_state_db, remove_autostart_service, AppConfig, ConflictResolution,
+    credentials, expand_tilde, is_path_excluded, open_state_db, AppConfig, ConflictResolution,
     DeletePolicy, Endpoint, SyncDirection, SyncPair, ThemeMode,
 };
 use theme::{apply_theme, probe_system_theme, AppliedTheme, SystemThemeSnapshot};
@@ -1023,40 +1024,51 @@ impl SyncBearGui {
                 self.save_config();
             }
 
-            let mut autostart = self.cfg.autostart_enabled;
-            if ui
-                .checkbox(&mut autostart, "Start SyncBear at login (systemd user)")
-                .changed()
+            #[cfg(target_os = "linux")]
             {
-                if autostart {
-                    let exe = std::env::current_exe()
-                        .unwrap_or_else(|_| PathBuf::from("syncbear-gui"));
-                    match install_autostart_service(&exe) {
-                        Ok(_) => {
-                            self.cfg.autostart_enabled = true;
-                            self.status_msg = "Autostart enabled".into();
+                let mut autostart = self.cfg.autostart_enabled;
+                if ui
+                    .checkbox(&mut autostart, "Start SyncBear at login (systemd user)")
+                    .changed()
+                {
+                    if autostart {
+                        let exe = std::env::current_exe()
+                            .unwrap_or_else(|_| PathBuf::from("syncbear-gui"));
+                        match install_autostart_service(&exe) {
+                            Ok(_) => {
+                                self.cfg.autostart_enabled = true;
+                                self.status_msg = "Autostart enabled".into();
+                            }
+                            Err(e) => {
+                                self.cfg.autostart_enabled = false;
+                                self.status_msg = format!("Autostart error: {e}");
+                            }
                         }
-                        Err(e) => {
-                            self.cfg.autostart_enabled = false;
-                            self.status_msg = format!("Autostart error: {e}");
+                    } else {
+                        match remove_autostart_service() {
+                            Ok(()) => {
+                                self.cfg.autostart_enabled = false;
+                                self.status_msg = "Autostart disabled".into();
+                            }
+                            Err(e) => self.status_msg = format!("Autostart error: {e}"),
                         }
                     }
-                } else {
-                    match remove_autostart_service() {
-                        Ok(()) => {
-                            self.cfg.autostart_enabled = false;
-                            self.status_msg = "Autostart disabled".into();
-                        }
-                        Err(e) => self.status_msg = format!("Autostart error: {e}"),
-                    }
+                    self.save_config();
                 }
-                self.save_config();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "systemd unit installed: {}",
+                        is_autostart_installed()
+                    ))
+                    .small()
+                    .color(self.applied_theme.muted_text),
+                );
             }
+            #[cfg(not(target_os = "linux"))]
             ui.label(
-                egui::RichText::new(format!(
-                    "systemd unit installed: {}",
-                    is_autostart_installed()
-                ))
+                egui::RichText::new(
+                    "Login autostart uses systemd user units on Linux. Use macOS Login Items or Windows Startup Apps on this platform.",
+                )
                 .small()
                 .color(self.applied_theme.muted_text),
             );

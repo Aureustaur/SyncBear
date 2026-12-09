@@ -105,7 +105,7 @@ impl StorageDriver for LocalFsDriver {
         let target = if clean.is_empty() {
             self.root.clone()
         } else {
-            self.root.join(clean)
+            crate::safe_join_rel(&self.root, clean)?
         };
         tokio::task::spawn_blocking(move || {
             let mut children = Vec::new();
@@ -178,7 +178,7 @@ impl StorageDriver for LocalFsDriver {
         local_dst: &Path,
         pool: &BufferPool,
     ) -> Result<u64, String> {
-        let src = self.root.join(&entry.rel_path);
+        let src = crate::safe_join_rel(&self.root, &entry.rel_path)?;
         stream_copy_bounded(&src, local_dst, pool).await
     }
 
@@ -189,7 +189,7 @@ impl StorageDriver for LocalFsDriver {
         _existing: Option<&FileEntry>,
         pool: &BufferPool,
     ) -> Result<FileEntry, String> {
-        let dst = self.root.join(rel_path);
+        let dst = crate::safe_join_rel(&self.root, rel_path)?;
         stream_copy_bounded(local_src, &dst, pool).await?;
         let meta = tokio::fs::metadata(&dst)
             .await
@@ -215,7 +215,7 @@ impl StorageDriver for LocalFsDriver {
         _existing: Option<&FileEntry>,
         move_to_trash: bool,
     ) -> Result<(), String> {
-        let path = self.root.join(rel_path);
+        let path = crate::safe_join_rel(&self.root, rel_path)?;
         if tokio::fs::try_exists(&path).await.unwrap_or(false) {
             if move_to_trash {
                 tokio::task::spawn_blocking(move || crate::trash::move_to_trash(&path))

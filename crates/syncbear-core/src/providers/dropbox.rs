@@ -85,30 +85,59 @@ pub fn dropbox_full_path(root_path: &str, rel_path: &str) -> String {
     }
 }
 
+/// Encode JSON as HTTP-safe ASCII for `Dropbox-API-Arg` headers (`\uXXXX` for U+007F+).
+pub fn encode_dropbox_api_arg(val: &serde_json::Value) -> String {
+    let raw = val.to_string();
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let code = ch as u32;
+        if code < 0x7F {
+            out.push(ch);
+        } else if code <= 0xFFFF {
+            out.push_str(&format!("\\u{code:04x}"));
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
+}
+
 fn strip_dropbox_prefix(entry: &DropboxMetadataEntry, base_path: &str) -> Option<String> {
-    let base_lower = base_path.to_ascii_lowercase();
     let display = entry
         .path_display
         .as_deref()
         .or(entry.path_lower.as_deref())?;
-    let lower = entry
+    let disp_segs: Vec<&str> = display.split('/').filter(|s| !s.is_empty()).collect();
+    let base_segs: Vec<&str> = base_path.split('/').filter(|s| !s.is_empty()).collect();
+
+    if base_segs.is_empty() {
+        return Some(disp_segs.join("/"));
+    }
+    if disp_segs.len() < base_segs.len() {
+        return None;
+    }
+
+    let lower_segs: Option<Vec<&str>> = entry
         .path_lower
         .as_deref()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| display.to_ascii_lowercase());
+        .map(|p| p.split('/').filter(|s| !s.is_empty()).collect());
 
-    if base_lower.is_empty() {
-        return Some(display.trim_start_matches('/').to_string());
+    for (idx, b_seg) in base_segs.iter().enumerate() {
+        let b_low = b_seg.to_lowercase();
+        let disp_matches = disp_segs[idx].to_lowercase() == b_low;
+        let low_matches = lower_segs
+            .as_ref()
+            .and_then(|ls| ls.get(idx))
+            .is_some_and(|l| l.to_lowercase() == b_low);
+        if !disp_matches && !low_matches {
+            return None;
+        }
     }
-    if lower == base_lower {
-        return Some(String::new());
-    }
-    let expected_prefix = format!("{base_lower}/");
-    if lower.starts_with(&expected_prefix) {
-        let rest = &display[expected_prefix.len()..];
-        return Some(rest.trim_start_matches('/').to_string());
-    }
-    None
+
+    Some(disp_segs[base_segs.len()..].join("/"))
 }
 
 impl DropboxDriver {
@@ -338,7 +367,7 @@ impl StorageDriver for DropboxDriver {
         }
 
         let remote_path = dropbox_full_path(&self.root_path, &entry.rel_path);
-        let arg = serde_json::json!({ "path": remote_path }).to_string();
+        let arg = encode_dropbox_api_arg(&serde_json::json!({ "path": remote_path }));
         let resp = self
             .http
             .post(format!("{DROPBOX_CONTENT_BASE}/files/download"))
@@ -422,7 +451,7 @@ impl StorageDriver for DropboxDriver {
             .await
             .map_err(|e| format!("transfer semaphore closed: {e}"))?;
 
-        let start_arg = serde_json::json!({ "close": false }).to_string();
+        let start_arg = encode_dropbox_api_arg(&serde_json::json!({ "close": false }));
         let start_resp = self
             .http
             .post(format!("{DROPBOX_CONTENT_BASE}/files/upload_session/start"))
@@ -465,14 +494,13 @@ impl StorageDriver for DropboxDriver {
             }
             pool.throttle_bytes(n).await;
             buf.truncate(n);
-            let append_arg = serde_json::json!({
+            let append_arg = encode_dropbox_api_arg(&serde_json::json!({
                 "cursor": {
                     "session_id": session.session_id,
                     "offset": offset,
                 },
                 "close": false,
-            })
-            .to_string();
+            }));
             let app_resp = self
                 .http
                 .post(format!("{DROPBOX_CONTENT_BASE}/files/upload_session/append_v2"))
@@ -493,7 +521,7 @@ impl StorageDriver for DropboxDriver {
         }
 
         let remote_path = dropbox_full_path(&self.root_path, rel_path);
-        let finish_arg = serde_json::json!({
+        let finish_arg = encode_dropbox_api_arg(&serde_json::json!({
             "cursor": {
                 "session_id": session.session_id,
                 "offset": offset,
@@ -504,8 +532,7 @@ impl StorageDriver for DropboxDriver {
                 "autorename": false,
                 "mute": false,
             }
-        })
-        .to_string();
+        }));
         let fin_resp = self
             .http
             .post(format!("{DROPBOX_CONTENT_BASE}/files/upload_session/finish"))
@@ -635,5 +662,34 @@ mod tests {
             strip_dropbox_prefix(&parsed.entries[1], "/SyncBear").as_deref(),
             Some("Docs/Notes.md")
         );
+
+        let unicode_entry = DropboxMetadataEntry {
+            tag: "file".into(),
+            name: "file.txt".into(),
+            id: None,
+            path_lower: Some("/izmir/file.txt".into()),
+            path_display: Some("/İzmir/file.txt".into()),
+            size: Some(12),
+            server_modified: None,
+            rev: None,
+        };
+        assert_eq!(
+            strip_dropbox_prefix(&unicode_entry, "/izmir").as_deref(),
+            Some("file.txt")
+        );
+        assert_eq!(
+            strip_dropbox_prefix(&unicode_entry, "/Sync").as_deref(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_encode_dropbox_api_arg_ascii_safe() {
+        let encoded = encode_dropbox_api_arg(&serde_json::json!({
+            "path": "/SyncBear/café-日本語-🐻.txt"
+        }));
+        assert!(encoded.is_ascii());
+        let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed["path"], "/SyncBear/café-日本語-🐻.txt");
     }
 }

@@ -170,14 +170,28 @@ impl GoogleDriveDriver {
     where
         F: FnMut(&str) -> reqwest::RequestBuilder,
     {
-        let token = self.bearer_token().await?;
+        let mut token = self.bearer_token().await?;
         let mut delay_secs = 1u64;
+        let mut refreshed_401 = false;
         for attempt in 0..5 {
             let resp = build_req(&token)
                 .send()
                 .await
                 .map_err(|e| format!("Google Drive HTTP request failed: {e}"))?;
             let status = resp.status();
+            if status == StatusCode::UNAUTHORIZED && !refreshed_401 {
+                refreshed_401 = true;
+                *self.cached_token.lock().await = None;
+                if let Some(new_tok) = self.try_refresh_oauth_token().await? {
+                    *self.cached_token.lock().await = Some(new_tok.clone());
+                    token = new_tok;
+                    continue;
+                }
+                return Err(
+                    "Google Drive returned HTTP 401 Unauthorized and no OAuth refresh token is available"
+                        .into(),
+                );
+            }
             if (status == StatusCode::TOO_MANY_REQUESTS
                 || status == StatusCode::FORBIDDEN
                 || status.is_server_error())

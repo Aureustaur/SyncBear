@@ -40,15 +40,14 @@ pub fn build_http_client() -> std::result::Result<reqwest::Client, String> {
 
 use rusqlite::{params, Connection, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinSet;
-use tracing::{debug, info, warn};
+use tracing::warn;
 
 /// Memory, concurrency, and optional bandwidth budget enforced across every transfer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -419,6 +418,44 @@ pub fn normalize_rel_path(raw: &str) -> String {
         .join("/")
 }
 
+/// Safely join a relative path from a remote provider or baseline onto a local root directory.
+/// Rejects empty/traversal segments, leading roots, Windows prefixes, backslashes, and NUL bytes.
+pub fn safe_join_rel(root: &Path, rel_path: &str) -> std::result::Result<PathBuf, String> {
+    if rel_path.is_empty() || rel_path.contains('\0') || rel_path.contains('\\') {
+        return Err(format!("unsafe relative path {rel_path:?}"));
+    }
+    let mut joined = root.to_path_buf();
+    let mut count = 0usize;
+    for seg in rel_path.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || (count == 0
+                && seg.len() >= 2
+                && seg.as_bytes()[0].is_ascii_alphabetic()
+                && seg.as_bytes()[1] == b':')
+        {
+            return Err(format!("unsafe relative path {rel_path:?}: invalid segment"));
+        }
+        let mut comps = Path::new(seg).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(os_seg)), None) => {
+                joined.push(os_seg);
+                count += 1;
+            }
+            _ => {
+                return Err(format!(
+                    "unsafe relative path {rel_path:?}: invalid path component"
+                ));
+            }
+        }
+    }
+    if count == 0 {
+        return Err(format!("unsafe relative path {rel_path:?}: empty path"));
+    }
+    Ok(joined)
+}
+
 /// Check whether `rel_path` matches or sits inside any path in `excluded_paths`.
 pub fn is_path_excluded(rel_path: &str, excluded_paths: &[String]) -> bool {
     let norm_rel = normalize_rel_path(rel_path);
@@ -521,8 +558,39 @@ impl AppConfig {
 
     pub fn load_or_default(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(_) => Self::default(),
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    let backup_name = format!(
+                        "{}.corrupt-{}",
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("config.json"),
+                        now_epoch_secs()
+                    );
+                    let backup_path = path.with_file_name(backup_name);
+                    match std::fs::rename(path, &backup_path) {
+                        Ok(()) => warn!(
+                            "Failed to parse config {}: {err}; backed up corrupt file to {} and using defaults",
+                            path.display(),
+                            backup_path.display()
+                        ),
+                        Err(rename_err) => warn!(
+                            "Failed to parse config {}: {err}; failed to back up corrupt file ({rename_err}); using defaults",
+                            path.display()
+                        ),
+                    }
+                    Self::default()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(err) => {
+                warn!(
+                    "Failed to read config {}: {err}; using defaults",
+                    path.display()
+                );
+                Self::default()
+            }
         }
     }
 
@@ -839,7 +907,7 @@ pub fn install_autostart_service(exec_path: &Path) -> std::result::Result<PathBu
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let unit_content = format!(
-        "[Unit]\nDescription=SyncBear RAM-Capped Sync Runner\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart={}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=SyncBear RAM-Capped Sync Runner\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=\"{}\"\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
         exec_path.display()
     );
     std::fs::write(&unit_path, unit_content).map_err(|e| e.to_string())?;
@@ -892,8 +960,21 @@ pub fn matches_ignore(rel_path: &str, patterns: &[String]) -> bool {
             if norm_rel.ends_with(&format!(".{ext}")) {
                 return true;
             }
-        } else if !pat.is_empty() && norm_rel.contains(pat) {
-            return true;
+        } else {
+            let norm_pat = normalize_rel_path(pat);
+            if !norm_pat.is_empty() {
+                let matched = if norm_pat.contains('/') {
+                    norm_rel == norm_pat
+                        || norm_rel.starts_with(&format!("{norm_pat}/"))
+                        || norm_rel.ends_with(&format!("/{norm_pat}"))
+                        || norm_rel.contains(&format!("/{norm_pat}/"))
+                } else {
+                    norm_rel.split('/').any(|seg| seg == norm_pat)
+                };
+                if matched {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -961,661 +1042,6 @@ fn collect_files_recursive(
         }
     }
     Ok(())
-}
-
-#[derive(Debug, Clone)]
-enum PlannedOp {
-    Upload {
-        rel_path: String,
-        src: PathBuf,
-        dst: PathBuf,
-    },
-    Download {
-        rel_path: String,
-        src: PathBuf,
-        dst: PathBuf,
-    },
-    ConflictCopyAndSync {
-        rel_path: String,
-        winner_is_src: bool,
-        src: PathBuf,
-        dst: PathBuf,
-        conflict_src: PathBuf,
-        conflict_dst: Option<PathBuf>,
-    },
-    DeleteLocal {
-        rel_path: String,
-        path: PathBuf,
-    },
-    DeleteRemote {
-        rel_path: String,
-        path: PathBuf,
-    },
-    RefreshBaseline {
-        rel_path: String,
-        local_size: i64,
-        local_mtime: i64,
-        remote_size: i64,
-        remote_mtime_ms: i64,
-    },
-    PruneBaseline {
-        rel_path: String,
-    },
-}
-
-#[derive(Debug)]
-enum ExecutedOp {
-    Uploaded {
-        rel_path: String,
-        bytes: u64,
-        local_size: i64,
-        local_mtime: i64,
-        remote_size: i64,
-        remote_mtime_ms: i64,
-    },
-    Downloaded {
-        rel_path: String,
-        bytes: u64,
-        local_size: i64,
-        local_mtime: i64,
-        remote_size: i64,
-        remote_mtime_ms: i64,
-    },
-    ConflictResolved {
-        rel_path: String,
-        bytes: u64,
-        local_size: i64,
-        local_mtime: i64,
-        remote_size: i64,
-        remote_mtime_ms: i64,
-    },
-    DeletedLocal {
-        rel_path: String,
-    },
-    DeletedRemote {
-        rel_path: String,
-    },
-}
-
-fn baseline_synced(b: &BaselineState) -> Option<&BaselineState> {
-    if b.status == "synced" && b.local_size.is_some() && b.remote_size.is_some() {
-        Some(b)
-    } else {
-        None
-    }
-}
-
-fn matches_src_baseline(src: &LocalScannedFile, base: &BaselineState) -> bool {
-    base.local_size == Some(src.size)
-        && base
-            .local_mtime
-            .is_some_and(|mt| (mt - src.mtime_secs).abs() <= 2)
-}
-
-fn matches_dst_baseline(dst: &LocalScannedFile, base: &BaselineState) -> bool {
-    base.remote_size == Some(dst.size)
-        && base
-            .remote_mtime_ms
-            .is_some_and(|ms| (ms / 1000 - dst.mtime_secs).abs() <= 2)
-}
-
-fn files_identical(src: &LocalScannedFile, dst: &LocalScannedFile) -> bool {
-    src.size == dst.size && (src.mtime_secs - dst.mtime_secs).abs() <= 2
-}
-
-/// Run a local/NAS sync pair with explicit `RamBudget`, returning a detailed `SyncReport`.
-pub fn run_local_or_nas_pair_with_budget(
-    conn: &Connection,
-    pair: &SyncPair,
-    budget: &RamBudget,
-) -> std::result::Result<SyncReport, String> {
-    let mut report = SyncReport {
-        pair_id: pair.id.clone(),
-        pair_name: pair.name.clone(),
-        ..Default::default()
-    };
-
-    if !pair.source.is_ready() || !pair.target.is_ready() {
-        let msg = format!(
-            "Endpoint not ready for pair [{}] (check path or NAS mount); paused safely without deleting files",
-            pair.name
-        );
-        warn!("{msg}");
-        report.paused_reason = Some(msg.clone());
-        report.warnings.push(msg);
-        return Ok(report);
-    }
-
-    let (src_root, dst_root) = match (&pair.source, &pair.target) {
-        (Endpoint::Local { path: s }, Endpoint::Local { path: d }) => {
-            (expand_tilde(s), expand_tilde(d))
-        }
-        (Endpoint::Local { path: s }, Endpoint::NasSmb { mount_path: d, .. }) => {
-            (expand_tilde(s), expand_tilde(d))
-        }
-        (Endpoint::NasSmb { mount_path: s, .. }, Endpoint::Local { path: d }) => {
-            (expand_tilde(s), expand_tilde(d))
-        }
-        (Endpoint::NasSmb { mount_path: s, .. }, Endpoint::NasSmb { mount_path: d, .. }) => {
-            (expand_tilde(s), expand_tilde(d))
-        }
-        _ => {
-            return Err(
-                "run_local_or_nas_pair currently supports Local and NasSmb endpoints".into(),
-            )
-        }
-    };
-
-    if !src_root.exists() {
-        return Err(format!("Source path does not exist: {}", src_root.display()));
-    }
-    if !dst_root.exists() {
-        std::fs::create_dir_all(&dst_root).map_err(|e| e.to_string())?;
-    }
-
-    let effective_ignores = pair.effective_ignore_patterns();
-    let pool = BufferPool::from_budget(budget)?;
-    let src_files = collect_local_files(&src_root, &effective_ignores)
-        .map_err(|e| format!("scan source {}: {e}", src_root.display()))?;
-    let dst_files = collect_local_files(&dst_root, &effective_ignores)
-        .map_err(|e| format!("scan target {}: {e}", dst_root.display()))?;
-    let baselines = load_pair_file_states(conn, &pair.id).map_err(|e| e.to_string())?;
-
-    let mut all_paths = BTreeSet::new();
-    all_paths.extend(src_files.keys().cloned());
-    all_paths.extend(dst_files.keys().cloned());
-    all_paths.extend(baselines.keys().cloned());
-
-    let now = now_epoch_secs();
-    let mut ops = Vec::new();
-
-    for rel in all_paths {
-        if is_path_excluded(&rel, &pair.excluded_paths) {
-            if baselines.contains_key(&rel) {
-                ops.push(PlannedOp::PruneBaseline { rel_path: rel });
-            }
-            continue;
-        }
-        let src = src_files.get(&rel);
-        let dst = dst_files.get(&rel);
-        let base = baselines.get(&rel).and_then(baseline_synced);
-
-        match (src, dst, base) {
-            (Some(s), Some(d), b_opt) => {
-                if files_identical(s, d) {
-                    report.skipped += 1;
-                    let needs_refresh = b_opt.is_none_or(|b| {
-                        !matches_src_baseline(s, b) || !matches_dst_baseline(d, b)
-                    });
-                    if needs_refresh {
-                        ops.push(PlannedOp::RefreshBaseline {
-                            rel_path: rel,
-                            local_size: s.size,
-                            local_mtime: s.mtime_secs,
-                            remote_size: d.size,
-                            remote_mtime_ms: d.mtime_secs * 1000,
-                        });
-                    }
-                    continue;
-                }
-
-                match (pair.direction, b_opt) {
-                    (SyncDirection::UploadOnly, _) => {
-                        ops.push(PlannedOp::Upload {
-                            rel_path: rel,
-                            src: s.abs_path.clone(),
-                            dst: dst_root.join(&s.rel_path),
-                        });
-                    }
-                    (SyncDirection::DownloadOnly, Some(b)) => {
-                        let s_mod = !matches_src_baseline(s, b);
-                        let d_mod = !matches_dst_baseline(d, b);
-                        if d_mod && !s_mod {
-                            ops.push(PlannedOp::Download {
-                                rel_path: rel,
-                                src: d.abs_path.clone(),
-                                dst: src_root.join(&d.rel_path),
-                            });
-                        } else if d_mod && s_mod {
-                            ops.push(PlannedOp::ConflictCopyAndSync {
-                                rel_path: rel,
-                                winner_is_src: false,
-                                src: s.abs_path.clone(),
-                                dst: d.abs_path.clone(),
-                                conflict_src: conflict_path_for(&s.abs_path, now),
-                                conflict_dst: None,
-                            });
-                        } else {
-                            report.skipped += 1;
-                        }
-                    }
-                    (SyncDirection::DownloadOnly, None) => {
-                        ops.push(PlannedOp::ConflictCopyAndSync {
-                            rel_path: rel,
-                            winner_is_src: false,
-                            src: s.abs_path.clone(),
-                            dst: d.abs_path.clone(),
-                            conflict_src: conflict_path_for(&s.abs_path, now),
-                            conflict_dst: None,
-                        });
-                    }
-                    (SyncDirection::Bidirectional, Some(b)) => {
-                        let s_mod = !matches_src_baseline(s, b);
-                        let d_mod = !matches_dst_baseline(d, b);
-                        match (s_mod, d_mod) {
-                            (true, false) => ops.push(PlannedOp::Upload {
-                                rel_path: rel,
-                                src: s.abs_path.clone(),
-                                dst: dst_root.join(&s.rel_path),
-                            }),
-                            (false, true) => ops.push(PlannedOp::Download {
-                                rel_path: rel,
-                                src: d.abs_path.clone(),
-                                dst: src_root.join(&d.rel_path),
-                            }),
-                            (true, true) => {
-                                let winner_is_src = s.mtime_secs >= d.mtime_secs;
-                                let conflict_rel_dst = conflict_path_for(&d.abs_path, now);
-                                ops.push(PlannedOp::ConflictCopyAndSync {
-                                    rel_path: rel,
-                                    winner_is_src,
-                                    src: s.abs_path.clone(),
-                                    dst: d.abs_path.clone(),
-                                    conflict_src: conflict_path_for(&s.abs_path, now),
-                                    conflict_dst: Some(conflict_rel_dst),
-                                });
-                            }
-                            (false, false) => report.skipped += 1,
-                        }
-                    }
-                    (SyncDirection::Bidirectional, None) => {
-                        let winner_is_src = s.mtime_secs >= d.mtime_secs;
-                        ops.push(PlannedOp::ConflictCopyAndSync {
-                            rel_path: rel,
-                            winner_is_src,
-                            src: s.abs_path.clone(),
-                            dst: d.abs_path.clone(),
-                            conflict_src: conflict_path_for(&s.abs_path, now),
-                            conflict_dst: Some(conflict_path_for(&d.abs_path, now)),
-                        });
-                    }
-                }
-            }
-            (Some(s), None, Some(b)) => {
-                let s_mod = !matches_src_baseline(s, b);
-                match pair.direction {
-                    SyncDirection::UploadOnly => ops.push(PlannedOp::Upload {
-                        rel_path: rel,
-                        src: s.abs_path.clone(),
-                        dst: dst_root.join(&s.rel_path),
-                    }),
-                    SyncDirection::Bidirectional => {
-                        if s_mod {
-                            ops.push(PlannedOp::Upload {
-                                rel_path: rel,
-                                src: s.abs_path.clone(),
-                                dst: dst_root.join(&s.rel_path),
-                            });
-                        } else {
-                            ops.push(PlannedOp::DeleteLocal {
-                                rel_path: rel,
-                                path: s.abs_path.clone(),
-                            });
-                        }
-                    }
-                    SyncDirection::DownloadOnly => {
-                        if !s_mod {
-                            ops.push(PlannedOp::DeleteLocal {
-                                rel_path: rel,
-                                path: s.abs_path.clone(),
-                            });
-                        } else {
-                            report.warnings.push(format!(
-                                "Skipped deleting locally modified file in DownloadOnly mode: {rel}"
-                            ));
-                            report.skipped += 1;
-                        }
-                    }
-                }
-            }
-            (Some(s), None, None) => match pair.direction {
-                SyncDirection::Bidirectional | SyncDirection::UploadOnly => {
-                    ops.push(PlannedOp::Upload {
-                        rel_path: rel,
-                        src: s.abs_path.clone(),
-                        dst: dst_root.join(&s.rel_path),
-                    });
-                }
-                SyncDirection::DownloadOnly => {
-                    report.skipped += 1;
-                }
-            },
-            (None, Some(d), Some(b)) => {
-                let d_mod = !matches_dst_baseline(d, b);
-                match pair.direction {
-                    SyncDirection::DownloadOnly => ops.push(PlannedOp::Download {
-                        rel_path: rel,
-                        src: d.abs_path.clone(),
-                        dst: src_root.join(&d.rel_path),
-                    }),
-                    SyncDirection::Bidirectional => {
-                        if d_mod {
-                            ops.push(PlannedOp::Download {
-                                rel_path: rel,
-                                src: d.abs_path.clone(),
-                                dst: src_root.join(&d.rel_path),
-                            });
-                        } else {
-                            ops.push(PlannedOp::DeleteRemote {
-                                rel_path: rel,
-                                path: d.abs_path.clone(),
-                            });
-                        }
-                    }
-                    SyncDirection::UploadOnly => {
-                        if !d_mod {
-                            ops.push(PlannedOp::DeleteRemote {
-                                rel_path: rel,
-                                path: d.abs_path.clone(),
-                            });
-                        } else {
-                            report.warnings.push(format!(
-                                "Skipped deleting target-modified file in UploadOnly mode: {rel}"
-                            ));
-                            report.skipped += 1;
-                        }
-                    }
-                }
-            }
-            (None, Some(d), None) => match pair.direction {
-                SyncDirection::Bidirectional | SyncDirection::DownloadOnly => {
-                    ops.push(PlannedOp::Download {
-                        rel_path: rel,
-                        src: d.abs_path.clone(),
-                        dst: src_root.join(&d.rel_path),
-                    });
-                }
-                SyncDirection::UploadOnly => {
-                    report.skipped += 1;
-                }
-            },
-            (None, None, Some(_)) | (None, None, None) => {
-                if baselines.contains_key(&rel) {
-                    ops.push(PlannedOp::PruneBaseline { rel_path: rel });
-                }
-            }
-        }
-    }
-
-    // Apply pure DB metadata updates synchronously first, then execute filesystem ops concurrently.
-    let mut io_ops = Vec::new();
-    for op in ops {
-        match op {
-            PlannedOp::RefreshBaseline {
-                rel_path,
-                local_size,
-                local_mtime,
-                remote_size,
-                remote_mtime_ms,
-            } => {
-                upsert_synced_state(
-                    conn,
-                    &pair.id,
-                    &rel_path,
-                    local_size,
-                    local_mtime,
-                    remote_size,
-                    remote_mtime_ms,
-                    None,
-                )
-                .map_err(|e| e.to_string())?;
-            }
-            PlannedOp::PruneBaseline { rel_path } => {
-                delete_file_state(conn, &pair.id, &rel_path).map_err(|e| e.to_string())?;
-            }
-            other => io_ops.push(other),
-        }
-    }
-
-    if io_ops.is_empty() {
-        return Ok(report);
-    }
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(budget.worker_threads)
-        .enable_all()
-        .build()
-        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
-
-    let executed = rt.block_on(execute_local_ops(io_ops, pool))?;
-
-    for item in executed {
-        match item {
-            ExecutedOp::Uploaded {
-                rel_path,
-                bytes,
-                local_size,
-                local_mtime,
-                remote_size,
-                remote_mtime_ms,
-            } => {
-                upsert_synced_state(
-                    conn,
-                    &pair.id,
-                    &rel_path,
-                    local_size,
-                    local_mtime,
-                    remote_size,
-                    remote_mtime_ms,
-                    None,
-                )
-                .map_err(|e| e.to_string())?;
-                report.uploaded += 1;
-                report.bytes_transferred += bytes;
-            }
-            ExecutedOp::Downloaded {
-                rel_path,
-                bytes,
-                local_size,
-                local_mtime,
-                remote_size,
-                remote_mtime_ms,
-            } => {
-                upsert_synced_state(
-                    conn,
-                    &pair.id,
-                    &rel_path,
-                    local_size,
-                    local_mtime,
-                    remote_size,
-                    remote_mtime_ms,
-                    None,
-                )
-                .map_err(|e| e.to_string())?;
-                report.downloaded += 1;
-                report.bytes_transferred += bytes;
-            }
-            ExecutedOp::ConflictResolved {
-                rel_path,
-                bytes,
-                local_size,
-                local_mtime,
-                remote_size,
-                remote_mtime_ms,
-            } => {
-                upsert_synced_state(
-                    conn,
-                    &pair.id,
-                    &rel_path,
-                    local_size,
-                    local_mtime,
-                    remote_size,
-                    remote_mtime_ms,
-                    None,
-                )
-                .map_err(|e| e.to_string())?;
-                report.conflicts += 1;
-                report.bytes_transferred += bytes;
-            }
-            ExecutedOp::DeletedLocal { rel_path } => {
-                delete_file_state(conn, &pair.id, &rel_path).map_err(|e| e.to_string())?;
-                report.deleted_local += 1;
-            }
-            ExecutedOp::DeletedRemote { rel_path } => {
-                delete_file_state(conn, &pair.id, &rel_path).map_err(|e| e.to_string())?;
-                report.deleted_remote += 1;
-            }
-        }
-    }
-
-    info!(
-        pair = %pair.name,
-        uploaded = report.uploaded,
-        downloaded = report.downloaded,
-        deleted_local = report.deleted_local,
-        deleted_remote = report.deleted_remote,
-        conflicts = report.conflicts,
-        skipped = report.skipped,
-        "Local/NAS sync run complete"
-    );
-
-    Ok(report)
-}
-
-async fn execute_local_ops(
-    ops: Vec<PlannedOp>,
-    pool: BufferPool,
-) -> std::result::Result<Vec<ExecutedOp>, String> {
-    let mut join_set: JoinSet<std::result::Result<ExecutedOp, String>> = JoinSet::new();
-
-    for op in ops {
-        let pool_c = pool.clone();
-        join_set.spawn(async move {
-            match op {
-                PlannedOp::Upload { rel_path, src, dst } => {
-                    let bytes = stream_copy_bounded(&src, &dst, &pool_c).await?;
-                    let (ls, lm) = read_size_mtime(&src).await?;
-                    let (rs, rm) = read_size_mtime(&dst).await?;
-                    debug!(rel = %rel_path, bytes, "Uploaded local/NAS file");
-                    Ok(ExecutedOp::Uploaded {
-                        rel_path,
-                        bytes,
-                        local_size: ls,
-                        local_mtime: lm,
-                        remote_size: rs,
-                        remote_mtime_ms: rm * 1000,
-                    })
-                }
-                PlannedOp::Download { rel_path, src, dst } => {
-                    let bytes = stream_copy_bounded(&src, &dst, &pool_c).await?;
-                    let (ls, lm) = read_size_mtime(&dst).await?;
-                    let (rs, rm) = read_size_mtime(&src).await?;
-                    debug!(rel = %rel_path, bytes, "Downloaded local/NAS file");
-                    Ok(ExecutedOp::Downloaded {
-                        rel_path,
-                        bytes,
-                        local_size: ls,
-                        local_mtime: lm,
-                        remote_size: rs,
-                        remote_mtime_ms: rm * 1000,
-                    })
-                }
-                PlannedOp::ConflictCopyAndSync {
-                    rel_path,
-                    winner_is_src,
-                    src,
-                    dst,
-                    conflict_src,
-                    conflict_dst,
-                } => {
-                    let mut total_bytes = 0u64;
-                    if winner_is_src {
-                        // Preserve target's older version as conflict copy, then push source to target.
-                        total_bytes += stream_copy_bounded(&dst, &conflict_src, &pool_c).await?;
-                        if let Some(cdst) = conflict_dst {
-                            total_bytes += stream_copy_bounded(&dst, &cdst, &pool_c).await?;
-                        }
-                        total_bytes += stream_copy_bounded(&src, &dst, &pool_c).await?;
-                    } else {
-                        // Preserve source's older version as conflict copy, then pull target to source.
-                        total_bytes += stream_copy_bounded(&src, &conflict_src, &pool_c).await?;
-                        if let Some(cdst) = conflict_dst {
-                            total_bytes += stream_copy_bounded(&src, &cdst, &pool_c).await?;
-                        }
-                        total_bytes += stream_copy_bounded(&dst, &src, &pool_c).await?;
-                    }
-                    let (ls, lm) = read_size_mtime(&src).await?;
-                    let (rs, rm) = read_size_mtime(&dst).await?;
-                    warn!(rel = %rel_path, "Resolved sync conflict with conflict copy");
-                    Ok(ExecutedOp::ConflictResolved {
-                        rel_path,
-                        bytes: total_bytes,
-                        local_size: ls,
-                        local_mtime: lm,
-                        remote_size: rs,
-                        remote_mtime_ms: rm * 1000,
-                    })
-                }
-                PlannedOp::DeleteLocal { rel_path, path } => {
-                    if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-                        tokio::fs::remove_file(&path)
-                            .await
-                            .map_err(|e| format!("delete {}: {e}", path.display()))?;
-                    }
-                    Ok(ExecutedOp::DeletedLocal { rel_path })
-                }
-                PlannedOp::DeleteRemote { rel_path, path } => {
-                    if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-                        tokio::fs::remove_file(&path)
-                            .await
-                            .map_err(|e| format!("delete {}: {e}", path.display()))?;
-                    }
-                    Ok(ExecutedOp::DeletedRemote { rel_path })
-                }
-                PlannedOp::RefreshBaseline { .. } | PlannedOp::PruneBaseline { .. } => {
-                    unreachable!("metadata ops handled before spawning")
-                }
-            }
-        });
-    }
-
-    let mut out = Vec::with_capacity(join_set.len());
-    while let Some(res) = join_set.join_next().await {
-        let item = res.map_err(|e| format!("worker task panicked: {e}"))??;
-        out.push(item);
-    }
-    Ok(out)
-}
-
-async fn read_size_mtime(path: &Path) -> std::result::Result<(i64, i64), String> {
-    let meta = tokio::fs::metadata(path)
-        .await
-        .map_err(|e| format!("stat {}: {e}", path.display()))?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    Ok((meta.len() as i64, mtime))
-}
-
-/// Legacy wrapper returning total transferred file count for local/NAS pairs.
-pub fn run_local_or_nas_pair(
-    conn: &Connection,
-    pair: &SyncPair,
-    chunk_size: usize,
-) -> std::result::Result<usize, String> {
-    let chunk_kb = (chunk_size / 1024).clamp(64, 16384);
-    let budget = RamBudget {
-        chunk_size_kb: chunk_kb,
-        ..RamBudget::default()
-    };
-    let report = run_local_or_nas_pair_with_budget(conn, pair, &budget)?;
-    if let Some(reason) = report.paused_reason {
-        return Err(reason);
-    }
-    Ok(report.total_transferred_files())
 }
 
 #[cfg(test)]
@@ -1726,26 +1152,29 @@ mod tests {
         std::fs::write(src.join("alpha.txt"), b"hello alpha").unwrap();
         std::fs::write(dst.join("beta.txt"), b"hello beta").unwrap();
 
-        let conn = open_state_db(&db).unwrap();
         let pair = make_pair("p1", src.clone(), dst.clone(), SyncDirection::Bidirectional);
         let budget = RamBudget::default();
+        let delete_guard = DeleteGuardConfig {
+            policy: DeletePolicy::PermanentDelete,
+            ..Default::default()
+        };
 
         // First sync: alpha uploaded, beta downloaded.
-        let r1 = run_local_or_nas_pair_with_budget(&conn, &pair, &budget).unwrap();
+        let r1 = engine::run_sync_pair_with_guard(&db, &pair, &budget, &delete_guard).unwrap();
         assert_eq!(r1.uploaded, 1);
         assert_eq!(r1.downloaded, 1);
         assert_eq!(std::fs::read(dst.join("alpha.txt")).unwrap(), b"hello alpha");
         assert_eq!(std::fs::read(src.join("beta.txt")).unwrap(), b"hello beta");
 
         // Second sync: nothing changed -> all skipped.
-        let r2 = run_local_or_nas_pair_with_budget(&conn, &pair, &budget).unwrap();
+        let r2 = engine::run_sync_pair_with_guard(&db, &pair, &budget, &delete_guard).unwrap();
         assert_eq!(r2.uploaded, 0);
         assert_eq!(r2.downloaded, 0);
         assert_eq!(r2.skipped, 2);
 
         // Delete alpha on target -> should propagate deletion to source.
         std::fs::remove_file(dst.join("alpha.txt")).unwrap();
-        let r3 = run_local_or_nas_pair_with_budget(&conn, &pair, &budget).unwrap();
+        let r3 = engine::run_sync_pair_with_guard(&db, &pair, &budget, &delete_guard).unwrap();
         assert_eq!(r3.deleted_local, 1);
         assert!(!src.join("alpha.txt").exists());
 
@@ -1758,7 +1187,7 @@ mod tests {
             .set_modified(SystemTime::now() + Duration::from_secs(10))
             .unwrap();
 
-        let r4 = run_local_or_nas_pair_with_budget(&conn, &pair, &budget).unwrap();
+        let r4 = engine::run_sync_pair_with_guard(&db, &pair, &budget, &delete_guard).unwrap();
         assert_eq!(r4.conflicts, 1);
         let conflict_count = std::fs::read_dir(&src)
             .unwrap()
@@ -1782,18 +1211,18 @@ mod tests {
         std::fs::write(src.join("up.txt"), b"upload me").unwrap();
         std::fs::write(dst.join("down.txt"), b"download me").unwrap();
 
-        let conn = open_state_db(&db).unwrap();
         let up_pair = make_pair("up", src.clone(), dst.clone(), SyncDirection::UploadOnly);
         let budget = RamBudget::default();
+        let guard = DeleteGuardConfig::default();
 
-        let r_up = run_local_or_nas_pair_with_budget(&conn, &up_pair, &budget).unwrap();
+        let r_up = engine::run_sync_pair_with_guard(&db, &up_pair, &budget, &guard).unwrap();
         assert_eq!(r_up.uploaded, 1);
         assert_eq!(r_up.downloaded, 0);
         assert!(dst.join("up.txt").exists());
         assert!(!src.join("down.txt").exists());
 
         let down_pair = make_pair("down", src.clone(), dst.clone(), SyncDirection::DownloadOnly);
-        let r_down = run_local_or_nas_pair_with_budget(&conn, &down_pair, &budget).unwrap();
+        let r_down = engine::run_sync_pair_with_guard(&db, &down_pair, &budget, &guard).unwrap();
         assert_eq!(r_down.downloaded, 1);
         assert!(src.join("down.txt").exists());
 
@@ -1809,7 +1238,6 @@ mod tests {
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("precious.txt"), b"keep me safe").unwrap();
 
-        let conn = open_state_db(&db).unwrap();
         let pair = SyncPair {
             id: "nas1".into(),
             name: "NAS Test".into(),
@@ -1826,8 +1254,13 @@ mod tests {
             excluded_paths: vec![],
             poll_interval_secs: 60,
         };
-        let report =
-            run_local_or_nas_pair_with_budget(&conn, &pair, &RamBudget::default()).unwrap();
+        let report = engine::run_sync_pair_with_guard(
+            &db,
+            &pair,
+            &RamBudget::default(),
+            &DeleteGuardConfig::default(),
+        )
+        .unwrap();
         assert!(report.paused_reason.is_some());
         assert_eq!(report.deleted_local, 0);
         assert!(src.join("precious.txt").exists());
@@ -1843,5 +1276,76 @@ mod tests {
         assert!(!is_path_excluded("Photos2/img.jpg", &excluded));
         assert!(is_path_excluded("Work/Archive/old.zip", &excluded));
         assert!(!is_path_excluded("Work/Current/new.md", &excluded));
+    }
+
+    #[test]
+    fn test_safe_join_rel_rejects_traversal() {
+        let root = Path::new("/tmp/syncbear-safe-join-root");
+        assert_eq!(
+            safe_join_rel(root, "docs/report.pdf").unwrap(),
+            root.join("docs").join("report.pdf")
+        );
+        assert_eq!(
+            safe_join_rel(root, "..hidden/.gitignore").unwrap(),
+            root.join("..hidden").join(".gitignore")
+        );
+        assert!(safe_join_rel(root, "").is_err());
+        assert!(safe_join_rel(root, "../etc/passwd").is_err());
+        assert!(safe_join_rel(root, "a/../../etc/passwd").is_err());
+        assert!(safe_join_rel(root, "a/./b").is_err());
+        assert!(safe_join_rel(root, "/abs/path").is_err());
+        assert!(safe_join_rel(root, r"..\secret").is_err());
+        assert!(safe_join_rel(root, "C:secret.txt").is_err());
+        assert!(safe_join_rel(root, "bad\0file").is_err());
+    }
+
+    #[test]
+    fn test_matches_ignore_segment_boundaries() {
+        let patterns = vec![
+            "target".to_string(),
+            ".git".to_string(),
+            "build/cache".to_string(),
+            "*.tmp".to_string(),
+        ];
+        assert!(matches_ignore("target/debug/syncbear", &patterns));
+        assert!(matches_ignore("crate/target/artifact", &patterns));
+        assert!(!matches_ignore("docs/sales_target.xlsx", &patterns));
+
+        assert!(matches_ignore(".git/config", &patterns));
+        assert!(!matches_ignore(".github/workflows/ci.yml", &patterns));
+        assert!(!matches_ignore(".gitignore", &patterns));
+
+        assert!(matches_ignore("build/cache/index.bin", &patterns));
+        assert!(matches_ignore("app/build/cache", &patterns));
+        assert!(!matches_ignore("build/cache2/index.bin", &patterns));
+        assert!(matches_ignore("notes/draft.tmp", &patterns));
+    }
+
+    #[test]
+    fn test_load_or_default_backs_up_corrupt_config() {
+        let root = make_temp_dir("corrupt-cfg");
+        let cfg_path = root.join("config.json");
+        std::fs::write(&cfg_path, "{ not valid json").unwrap();
+
+        let loaded = AppConfig::load_or_default(&cfg_path);
+        assert!(loaded.pairs.is_empty());
+        assert!(!cfg_path.exists());
+
+        let backups: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("config.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(backups[0].path()).unwrap(),
+            "{ not valid json"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
