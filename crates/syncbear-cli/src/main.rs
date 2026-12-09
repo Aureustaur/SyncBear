@@ -222,6 +222,7 @@ fn run_wizard(force_advanced: bool) {
         target,
         db_path_override: None,
         ignore_patterns: vec!["*.tmp".into(), "*.part".into(), ".DS_Store".into()],
+        excluded_paths: Vec::new(),
     });
 
     match open_state_db(&cfg.db_path) {
@@ -405,7 +406,18 @@ fn main() {
                     println!("No sync pairs configured yet. Run: syncbear wizard");
                 } else {
                     for p in &cfg.pairs {
-                        println!("[{}] {} ({:?}, enabled={})", p.id, p.name, p.direction, p.enabled);
+                        if p.excluded_paths.is_empty() {
+                            println!("[{}] {} ({:?}, enabled={})", p.id, p.name, p.direction, p.enabled);
+                        } else {
+                            println!(
+                                "[{}] {} ({:?}, enabled={}, excluded={})",
+                                p.id,
+                                p.name,
+                                p.direction,
+                                p.enabled,
+                                p.excluded_paths.len()
+                            );
+                        }
                     }
                 }
             }

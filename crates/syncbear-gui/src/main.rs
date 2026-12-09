@@ -1,6 +1,7 @@
 mod assets;
 mod dialogs;
 mod runner;
+mod selective;
 mod theme;
 mod tray;
 
@@ -11,6 +12,10 @@ use dialogs::{
 use eframe::egui;
 use ksni::blocking::Handle as TrayHandle;
 use runner::{spawn_runner, PairRunState, RunnerCommand, RunnerHandle, RunnerSnapshot};
+use selective::{
+    format_bytes, has_excluded_descendant, is_node_checked, toggle_node_selection,
+};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use syncbear_core::{
@@ -27,6 +32,12 @@ enum ActiveTab {
     Activity,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectiveTarget {
+    Wizard,
+    ExistingPair(usize),
+}
+
 struct SyncBearGui {
     cfg_path: PathBuf,
     cfg: AppConfig,
@@ -38,6 +49,11 @@ struct SyncBearGui {
     show_wizard: bool,
     editing_pair_idx: Option<usize>,
     show_remote_browser: bool,
+    show_selective_sync: bool,
+    selective_target: SelectiveTarget,
+    selective_excluded_draft: Vec<String>,
+    selective_expanded: HashSet<String>,
+    wizard_excluded_paths: Vec<String>,
     pair_name: String,
     local_dir: String,
     target_kind: usize,
@@ -106,6 +122,11 @@ impl SyncBearGui {
             show_wizard: false,
             editing_pair_idx: None,
             show_remote_browser: false,
+            show_selective_sync: false,
+            selective_target: SelectiveTarget::Wizard,
+            selective_excluded_draft: Vec::new(),
+            selective_expanded: HashSet::new(),
+            wizard_excluded_paths: Vec::new(),
             pair_name: "Nextcloud Docs".into(),
             local_dir: default_local,
             target_kind: 0,
@@ -175,6 +196,7 @@ impl SyncBearGui {
         self.target_kind = 0;
         self.direction_idx = 0;
         self.remote_or_mount = "/SyncBear".into();
+        self.wizard_excluded_paths.clear();
         self.nc_password.clear();
         self.gdrive_token.clear();
         self.show_wizard = true;
@@ -186,6 +208,7 @@ impl SyncBearGui {
         };
         self.editing_pair_idx = Some(idx);
         self.pair_name = pair.name;
+        self.wizard_excluded_paths = pair.excluded_paths;
         self.direction_idx = match pair.direction {
             SyncDirection::Bidirectional => 0,
             SyncDirection::UploadOnly => 1,
@@ -267,6 +290,68 @@ impl SyncBearGui {
         });
     }
 
+    fn open_selective_sync_for_wizard(&mut self) {
+        self.selective_target = SelectiveTarget::Wizard;
+        self.selective_excluded_draft = self.wizard_excluded_paths.clone();
+        self.selective_expanded.clear();
+        self.show_selective_sync = true;
+        let _ = self.runner.cmd_tx.send(RunnerCommand::ClearSelectiveCache);
+        self.request_selective_children("");
+    }
+
+    fn open_selective_sync_for_pair(&mut self, idx: usize) {
+        let Some(pair) = self.cfg.pairs.get(idx).cloned() else {
+            return;
+        };
+        self.selective_target = SelectiveTarget::ExistingPair(idx);
+        self.selective_excluded_draft = pair.excluded_paths;
+        self.selective_expanded.clear();
+        self.show_selective_sync = true;
+        let _ = self.runner.cmd_tx.send(RunnerCommand::ClearSelectiveCache);
+        self.request_selective_children("");
+    }
+
+    fn selective_endpoint_and_creds(&self) -> (Endpoint, Option<String>, Option<String>) {
+        match self.selective_target {
+            SelectiveTarget::Wizard => {
+                let ep = self.build_wizard_target();
+                let nc_pw = if self.target_kind == 0 && !self.nc_password.is_empty() {
+                    Some(self.nc_password.clone())
+                } else {
+                    None
+                };
+                let gd_tok = if self.target_kind == 2 && !self.gdrive_token.is_empty() {
+                    Some(self.gdrive_token.clone())
+                } else {
+                    None
+                };
+                (ep, nc_pw, gd_tok)
+            }
+            SelectiveTarget::ExistingPair(idx) => {
+                let ep = self
+                    .cfg
+                    .pairs
+                    .get(idx)
+                    .map(|p| p.target.clone())
+                    .unwrap_or_else(|| self.build_wizard_target());
+                (ep, None, None)
+            }
+        }
+    }
+
+    fn request_selective_children(&self, rel_dir: &str) {
+        let (endpoint, nc_password, gdrive_token) = self.selective_endpoint_and_creds();
+        let _ = self
+            .runner
+            .cmd_tx
+            .send(RunnerCommand::ListSelectiveChildren {
+                endpoint,
+                rel_dir: rel_dir.to_string(),
+                nc_password,
+                gdrive_token,
+            });
+    }
+
     fn add_or_update_pair_from_wizard(&mut self) {
         let target = self.build_wizard_target();
         if self.target_kind == 0 && !self.nc_password.is_empty() {
@@ -287,6 +372,7 @@ impl SyncBearGui {
             path: expand_tilde(&PathBuf::from(self.local_dir.trim())),
         };
         let name = self.pair_name.trim().to_string();
+        let excluded_paths = self.wizard_excluded_paths.clone();
 
         if let Some(edit_idx) = self.editing_pair_idx {
             if let Some(existing) = self.cfg.pairs.get_mut(edit_idx) {
@@ -294,6 +380,7 @@ impl SyncBearGui {
                 existing.direction = direction;
                 existing.source = source;
                 existing.target = target;
+                existing.excluded_paths = excluded_paths;
             }
             self.editing_pair_idx = None;
         } else {
@@ -312,8 +399,10 @@ impl SyncBearGui {
                 target,
                 db_path_override: None,
                 ignore_patterns: vec!["*.tmp".into(), "*.part".into(), ".DS_Store".into()],
+                excluded_paths,
             });
         }
+        self.wizard_excluded_paths.clear();
         self.nc_password.clear();
         self.gdrive_token.clear();
         self.save_config();
@@ -457,6 +546,7 @@ impl SyncBearGui {
         let mut pair_to_sync: Option<String> = None;
         let mut pair_to_toggle: Option<usize> = None;
         let mut pair_to_edit: Option<usize> = None;
+        let mut pair_to_selective: Option<usize> = None;
         let mut pair_to_delete: Option<usize> = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -516,6 +606,16 @@ impl SyncBearGui {
                                     .small()
                                     .color(self.applied_theme.muted_text),
                             );
+                            if !p.excluded_paths.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Selective ({} excluded)",
+                                        p.excluded_paths.len()
+                                    ))
+                                    .small()
+                                    .color(self.applied_theme.accent),
+                                );
+                            }
                         });
                     });
 
@@ -567,6 +667,9 @@ impl SyncBearGui {
                         if ui.button("Edit").clicked() {
                             pair_to_edit = Some(idx);
                         }
+                        if ui.button("Choose Folders…").clicked() {
+                            pair_to_selective = Some(idx);
+                        }
                         if let Endpoint::Local { path } = &p.source {
                             if ui.button("Open Folder").clicked() {
                                 open_folder_in_file_manager(&expand_tilde(path));
@@ -592,6 +695,9 @@ impl SyncBearGui {
         }
         if let Some(idx) = pair_to_edit {
             self.open_edit_pair_wizard(idx);
+        }
+        if let Some(idx) = pair_to_selective {
+            self.open_selective_sync_for_pair(idx);
         }
         if let Some(idx) = pair_to_delete {
             self.cfg.pairs.remove(idx);
@@ -950,6 +1056,24 @@ impl SyncBearGui {
                             }
                         });
                         ui.end_row();
+
+                        ui.label("Selective sync:");
+                        ui.horizontal(|ui| {
+                            if ui.button("Choose Folders to Sync…").clicked() {
+                                self.open_selective_sync_for_wizard();
+                            }
+                            let summary = if self.wizard_excluded_paths.is_empty() {
+                                "All folders & files".to_string()
+                            } else {
+                                format!("{} item(s) excluded", self.wizard_excluded_paths.len())
+                            };
+                            ui.label(
+                                egui::RichText::new(summary)
+                                    .small()
+                                    .color(self.applied_theme.muted_text),
+                            );
+                        });
+                        ui.end_row();
                     });
 
                 ui.add_space(10.0);
@@ -1100,6 +1224,227 @@ impl SyncBearGui {
             self.show_remote_browser = false;
         }
     }
+
+    fn draw_selective_sync_window(&mut self, ctx: &egui::Context, snapshot: &RunnerSnapshot) {
+        if !self.show_selective_sync {
+            return;
+        }
+        let mut open = self.show_selective_sync;
+        let (endpoint, _, _) = self.selective_endpoint_and_creds();
+        let mut dirs_to_fetch: Vec<String> = Vec::new();
+        let mut apply_clicked = false;
+        let mut cancel_clicked = false;
+
+        egui::Window::new("Selective Sync — Choose Folders & Files")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .default_height(460.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(format!("Target: {}", endpoint_label(&endpoint)))
+                        .monospace()
+                        .small(),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Unchecked folders and files will not be downloaded or synced. Existing items on the server will not be deleted.",
+                    )
+                    .small()
+                    .color(self.applied_theme.muted_text),
+                );
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    if ui.button("Select All").clicked() {
+                        self.selective_excluded_draft.clear();
+                    }
+                    if ui.button("Refresh").clicked() {
+                        let _ = self.runner.cmd_tx.send(RunnerCommand::ClearSelectiveCache);
+                        dirs_to_fetch.push(String::new());
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} excluded",
+                                self.selective_excluded_draft.len()
+                            ))
+                            .small()
+                            .color(self.applied_theme.muted_text),
+                        );
+                    });
+                });
+
+                ui.separator();
+
+                if let Some(err) = &snapshot.selective_tree.error {
+                    ui.colored_label(self.applied_theme.danger, err);
+                }
+
+                let tree_frame = egui::Frame::new()
+                    .fill(self.applied_theme.window_bg)
+                    .stroke(self.applied_theme.card_stroke)
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::same(8));
+
+                tree_frame.show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        render_selective_tree_level(
+                            ui,
+                            "",
+                            0,
+                            snapshot,
+                            &self.applied_theme,
+                            &mut self.selective_excluded_draft,
+                            &mut self.selective_expanded,
+                            &mut dirs_to_fetch,
+                        );
+                    });
+                });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let apply_btn = egui::Button::new("Apply").fill(self.applied_theme.accent);
+                    if ui.add(apply_btn).clicked() {
+                        apply_clicked = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+
+        for dir in dirs_to_fetch {
+            self.request_selective_children(&dir);
+        }
+
+        if apply_clicked {
+            let updated = self.selective_excluded_draft.clone();
+            match self.selective_target {
+                SelectiveTarget::Wizard => {
+                    self.wizard_excluded_paths = updated;
+                }
+                SelectiveTarget::ExistingPair(idx) => {
+                    if let Some(pair) = self.cfg.pairs.get_mut(idx) {
+                        pair.excluded_paths = updated;
+                    }
+                    self.save_config();
+                }
+            }
+            self.show_selective_sync = false;
+        } else if cancel_clicked || !open {
+            self.show_selective_sync = false;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_selective_tree_level(
+    ui: &mut egui::Ui,
+    parent_rel: &str,
+    depth: usize,
+    snapshot: &RunnerSnapshot,
+    theme: &AppliedTheme,
+    excluded: &mut Vec<String>,
+    expanded: &mut HashSet<String>,
+    dirs_to_fetch: &mut Vec<String>,
+) {
+    if snapshot.selective_tree.loading_dirs.contains(parent_rel) {
+        ui.horizontal(|ui| {
+            ui.add_space(depth as f32 * 18.0);
+            ui.label(egui::RichText::new("Loading...").small().color(theme.muted_text));
+        });
+        return;
+    }
+
+    let Some(children) = snapshot.selective_tree.cache.get(parent_rel) else {
+        return;
+    };
+
+    if children.is_empty() && parent_rel.is_empty() {
+        ui.label(
+            egui::RichText::new("This folder is empty.")
+                .small()
+                .color(theme.muted_text),
+        );
+        return;
+    }
+
+    for child in children {
+        let child_rel = if parent_rel.is_empty() {
+            child.name.clone()
+        } else {
+            format!("{parent_rel}/{}", child.name)
+        };
+
+        let mut checked = is_node_checked(&child_rel, excluded);
+        let partial = child.is_dir && checked && has_excluded_descendant(&child_rel, excluded);
+
+        ui.horizontal(|ui| {
+            ui.add_space(depth as f32 * 18.0);
+            if child.is_dir {
+                let is_open = expanded.contains(&child_rel);
+                let arrow = if is_open { "v" } else { ">" };
+                if ui.small_button(arrow).clicked() {
+                    if is_open {
+                        expanded.remove(&child_rel);
+                    } else {
+                        expanded.insert(child_rel.clone());
+                        if !snapshot.selective_tree.cache.contains_key(&child_rel)
+                            && !snapshot.selective_tree.loading_dirs.contains(&child_rel)
+                        {
+                            dirs_to_fetch.push(child_rel.clone());
+                        }
+                    }
+                }
+            } else {
+                ui.add_space(24.0);
+            }
+
+            if ui.checkbox(&mut checked, "").changed() {
+                toggle_node_selection(
+                    &child_rel,
+                    checked,
+                    excluded,
+                    &snapshot.selective_tree.cache,
+                );
+            }
+
+            if child.is_dir {
+                ui.strong(&child.name);
+                if partial {
+                    ui.label(
+                        egui::RichText::new("(partial)")
+                            .small()
+                            .color(theme.warning),
+                    );
+                }
+            } else {
+                ui.label(&child.name);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format_bytes(child.size))
+                            .small()
+                            .color(theme.muted_text),
+                    );
+                });
+            }
+        });
+
+        if child.is_dir && expanded.contains(&child_rel) {
+            render_selective_tree_level(
+                ui,
+                &child_rel,
+                depth + 1,
+                snapshot,
+                theme,
+                excluded,
+                expanded,
+                dirs_to_fetch,
+            );
+        }
+    }
 }
 
 impl eframe::App for SyncBearGui {
@@ -1235,6 +1580,7 @@ impl eframe::App for SyncBearGui {
 
         self.draw_wizard_window(&ctx, &snapshot);
         self.draw_remote_browser_window(&ctx, &snapshot);
+        self.draw_selective_sync_window(&ctx, &snapshot);
     }
 }
 

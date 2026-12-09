@@ -1,5 +1,5 @@
 use eframe::egui;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use syncbear_core::providers::gdrive::{oauth2_loopback_sign_in, GoogleDriveDriver};
@@ -7,8 +7,9 @@ use syncbear_core::providers::nextcloud::{login_flow_v2_interactive, NextcloudCl
 use syncbear_core::providers::StorageDriver;
 use syncbear_core::timeparse::format_utc_compact;
 use syncbear_core::{
-    list_endpoint_subdirs, run_sync_pair_async_with_progress, start_pair_watcher,
-    test_endpoint_connection, AppConfig, BufferPool, Endpoint, SyncPair, SyncProgress, SyncReport,
+    list_endpoint_dir_children, list_endpoint_subdirs, run_sync_pair_async_with_progress,
+    start_pair_watcher, test_endpoint_connection, AppConfig, BufferPool, DirChild, Endpoint,
+    SyncPair, SyncProgress, SyncReport,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -53,6 +54,13 @@ pub struct RemoteBrowseState {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct SelectiveTreeState {
+    pub loading_dirs: HashSet<String>,
+    pub cache: HashMap<String, Vec<DirChild>>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct RunnerSnapshot {
     pub global_paused: bool,
     pub syncing_all: bool,
@@ -63,6 +71,7 @@ pub struct RunnerSnapshot {
     pub test_connection_result: Option<Result<String, String>>,
     pub testing_connection: bool,
     pub remote_browse: RemoteBrowseState,
+    pub selective_tree: SelectiveTreeState,
     pub auth_in_progress: bool,
     pub auth_seq: u64,
     pub auth_result: Option<Result<String, String>>,
@@ -87,6 +96,13 @@ pub enum RunnerCommand {
         nc_password: Option<String>,
         gdrive_token: Option<String>,
     },
+    ListSelectiveChildren {
+        endpoint: Endpoint,
+        rel_dir: String,
+        nc_password: Option<String>,
+        gdrive_token: Option<String>,
+    },
+    ClearSelectiveCache,
     NextcloudLoginV2 {
         base_url: String,
     },
@@ -242,6 +258,48 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                     });
                                     ctx.request_repaint();
                                 }
+                                Some(RunnerCommand::ClearSelectiveCache) => {
+                                    status_tx.send_modify(|s| {
+                                        s.selective_tree.loading_dirs.clear();
+                                        s.selective_tree.cache.clear();
+                                        s.selective_tree.error = None;
+                                    });
+                                    ctx.request_repaint();
+                                }
+                                Some(RunnerCommand::ListSelectiveChildren {
+                                    endpoint,
+                                    rel_dir,
+                                    nc_password,
+                                    gdrive_token,
+                                }) => {
+                                    let clean_dir = rel_dir.trim_matches('/').to_string();
+                                    status_tx.send_modify(|s| {
+                                        s.selective_tree.loading_dirs.insert(clean_dir.clone());
+                                        s.selective_tree.error = None;
+                                    });
+                                    ctx.request_repaint();
+
+                                    let res = list_dir_children_with_override(
+                                        &endpoint,
+                                        &clean_dir,
+                                        nc_password,
+                                        gdrive_token,
+                                    )
+                                    .await;
+                                    status_tx.send_modify(|s| {
+                                        s.selective_tree.loading_dirs.remove(&clean_dir);
+                                        match res {
+                                            Ok(children) => {
+                                                s.selective_tree.cache.insert(clean_dir, children);
+                                                s.selective_tree.error = None;
+                                            }
+                                            Err(err) => {
+                                                s.selective_tree.error = Some(err);
+                                            }
+                                        }
+                                    });
+                                    ctx.request_repaint();
+                                }
                                 Some(RunnerCommand::NextcloudLoginV2 { base_url }) => {
                                     status_tx.send_modify(|s| {
                                         s.auth_in_progress = true;
@@ -391,6 +449,44 @@ async fn list_remote_with_override(
         return drv.list_subdirs(rel_dir).await;
     }
     list_endpoint_subdirs(endpoint, rel_dir).await
+}
+
+async fn list_dir_children_with_override(
+    endpoint: &Endpoint,
+    rel_dir: &str,
+    nc_password: Option<String>,
+    gdrive_token: Option<String>,
+) -> Result<Vec<DirChild>, String> {
+    if let (
+        Endpoint::Nextcloud {
+            base_url,
+            remote_path,
+            username,
+        },
+        Some(pw),
+    ) = (endpoint, nc_password.filter(|p| !p.is_empty()))
+    {
+        let client = NextcloudClient::with_password(base_url, remote_path, username, pw)?;
+        return client.list_dir_children(rel_dir).await;
+    }
+    if let (
+        Endpoint::GoogleDrive {
+            folder_id,
+            remote_path,
+            account_label,
+        },
+        Some(tok),
+    ) = (endpoint, gdrive_token.filter(|t| !t.is_empty()))
+    {
+        let drv = GoogleDriveDriver::with_token(
+            folder_id.clone(),
+            remote_path.clone(),
+            account_label.clone(),
+            Some(tok),
+        )?;
+        return drv.list_dir_children(rel_dir).await;
+    }
+    list_endpoint_dir_children(endpoint, rel_dir).await
 }
 
 async fn run_all_pairs(

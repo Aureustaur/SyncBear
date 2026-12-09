@@ -1,0 +1,160 @@
+use std::collections::HashMap;
+use syncbear_core::{is_path_excluded, normalize_rel_path, DirChild};
+
+pub fn is_node_checked(rel_path: &str, excluded: &[String]) -> bool {
+    !is_path_excluded(rel_path, excluded)
+}
+
+pub fn has_excluded_descendant(rel_path: &str, excluded: &[String]) -> bool {
+    let norm = normalize_rel_path(rel_path);
+    if norm.is_empty() {
+        return !excluded.is_empty();
+    }
+    let prefix = format!("{norm}/");
+    excluded
+        .iter()
+        .any(|ex| normalize_rel_path(ex).starts_with(&prefix))
+}
+
+/// Toggle selection of `rel_path` in `excluded` (supporting Nextcloud-style ancestor splitting).
+pub fn toggle_node_selection(
+    rel_path: &str,
+    checked: bool,
+    excluded: &mut Vec<String>,
+    tree_cache: &HashMap<String, Vec<DirChild>>,
+) {
+    let target = normalize_rel_path(rel_path);
+    if target.is_empty() {
+        return;
+    }
+
+    if !checked {
+        let prefix = format!("{target}/");
+        excluded.retain(|ex| {
+            let n = normalize_rel_path(ex);
+            n != target && !n.starts_with(&prefix)
+        });
+        excluded.push(target);
+        normalize_excluded_list(excluded);
+        return;
+    }
+
+    // Checked = true: remove exact match and descendants first.
+    let target_prefix = format!("{target}/");
+    excluded.retain(|ex| {
+        let n = normalize_rel_path(ex);
+        n != target && !n.starts_with(&target_prefix)
+    });
+
+    // If an ancestor folder was excluded, split that ancestor down to `target` using loaded siblings
+    // so only `target` (and its subtree) becomes checked while siblings remain excluded.
+    let ancestor = excluded.iter().find_map(|ex| {
+        let n = normalize_rel_path(ex);
+        if !n.is_empty() && target.starts_with(&format!("{n}/")) {
+            Some(n)
+        } else {
+            None
+        }
+    });
+
+    if let Some(anc) = ancestor {
+        excluded.retain(|ex| normalize_rel_path(ex) != anc);
+        let rel_inside = target.strip_prefix(&format!("{anc}/")).unwrap_or("");
+        let mut cur_dir = anc;
+        for seg in rel_inside.split('/').filter(|s| !s.is_empty()) {
+            if let Some(children) = tree_cache.get(&cur_dir) {
+                for child in children {
+                    if child.name != seg {
+                        let sib = format!("{cur_dir}/{}", child.name);
+                        excluded.push(sib);
+                    }
+                }
+            }
+            cur_dir = format!("{cur_dir}/{seg}");
+        }
+    }
+
+    normalize_excluded_list(excluded);
+}
+
+fn normalize_excluded_list(excluded: &mut Vec<String>) {
+    for item in excluded.iter_mut() {
+        *item = normalize_rel_path(item);
+    }
+    excluded.retain(|s| !s.is_empty());
+    excluded.sort();
+    excluded.dedup();
+}
+
+pub fn format_bytes(bytes: i64) -> String {
+    if bytes <= 0 {
+        return "0 B".into();
+    }
+    let b = bytes as f64;
+    if b < 1024.0 {
+        format!("{bytes} B")
+    } else if b < 1024.0 * 1024.0 {
+        format!("{:.1} KB", b / 1024.0)
+    } else if b < 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", b / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_toggle_node_selection_and_ancestor_split() {
+        let mut cache = HashMap::new();
+        cache.insert(
+            "Projects".into(),
+            vec![
+                DirChild {
+                    name: "SyncBear".into(),
+                    is_dir: true,
+                    size: 0,
+                },
+                DirChild {
+                    name: "Archive".into(),
+                    is_dir: true,
+                    size: 0,
+                },
+            ],
+        );
+        cache.insert(
+            "Projects/SyncBear".into(),
+            vec![
+                DirChild {
+                    name: "src".into(),
+                    is_dir: true,
+                    size: 0,
+                },
+                DirChild {
+                    name: "target".into(),
+                    is_dir: true,
+                    size: 0,
+                },
+            ],
+        );
+
+        let mut excluded = Vec::new();
+        // Uncheck whole "Projects" folder.
+        toggle_node_selection("Projects", false, &mut excluded, &cache);
+        assert_eq!(excluded, vec!["Projects"]);
+        assert!(!is_node_checked("Projects/SyncBear/src", &excluded));
+
+        // Re-check just "Projects/SyncBear/src": splits "Projects" -> excludes Archive & target.
+        toggle_node_selection("Projects/SyncBear/src", true, &mut excluded, &cache);
+        assert_eq!(
+            excluded,
+            vec!["Projects/Archive", "Projects/SyncBear/target"]
+        );
+        assert!(is_node_checked("Projects/SyncBear/src", &excluded));
+        assert!(has_excluded_descendant("Projects", &excluded));
+        assert!(!is_node_checked("Projects/Archive", &excluded));
+        assert!(!is_node_checked("Projects/SyncBear/target", &excluded));
+    }
+}

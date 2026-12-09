@@ -10,6 +10,13 @@ use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirChild {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct FileEntry {
     pub rel_path: String,
@@ -27,6 +34,7 @@ pub trait StorageDriver: Send + Sync {
     }
     async fn check_ready(&self) -> Result<(), String>;
     async fn test_connection(&self) -> Result<String, String>;
+    async fn list_dir_children(&self, rel_dir: &str) -> Result<Vec<DirChild>, String>;
     async fn list_subdirs(&self, rel_dir: &str) -> Result<Vec<String>, String>;
     async fn list_files(&self, ignores: &[String]) -> Result<Vec<FileEntry>, String>;
     async fn download_to_local(
@@ -87,7 +95,7 @@ impl StorageDriver for LocalFsDriver {
         Ok(format!("Ready: {}", self.root.display()))
     }
 
-    async fn list_subdirs(&self, rel_dir: &str) -> Result<Vec<String>, String> {
+    async fn list_dir_children(&self, rel_dir: &str) -> Result<Vec<DirChild>, String> {
         let clean = rel_dir.trim_matches('/');
         let target = if clean.is_empty() {
             self.root.clone()
@@ -95,21 +103,47 @@ impl StorageDriver for LocalFsDriver {
             self.root.join(clean)
         };
         tokio::task::spawn_blocking(move || {
-            let mut dirs = Vec::new();
+            let mut children = Vec::new();
             let entries = std::fs::read_dir(&target)
                 .map_err(|e| format!("read_dir {}: {e}", target.display()))?;
             for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    if let Some(name) = entry.file_name().to_str() {
-                        dirs.push(name.to_string());
-                    }
+                let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                    continue;
+                };
+                if name.ends_with(".syncbear-tmp") {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    children.push(DirChild {
+                        name,
+                        is_dir: true,
+                        size: 0,
+                    });
+                } else if meta.is_file() {
+                    children.push(DirChild {
+                        name,
+                        is_dir: false,
+                        size: meta.len() as i64,
+                    });
                 }
             }
-            dirs.sort();
-            Ok(dirs)
+            children.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+            Ok(children)
         })
         .await
-        .map_err(|e| format!("list_subdirs task failed: {e}"))?
+        .map_err(|e| format!("list_dir_children task failed: {e}"))?
+    }
+
+    async fn list_subdirs(&self, rel_dir: &str) -> Result<Vec<String>, String> {
+        let children = self.list_dir_children(rel_dir).await?;
+        Ok(children
+            .into_iter()
+            .filter(|c| c.is_dir)
+            .map(|c| c.name)
+            .collect())
     }
 
     async fn list_files(&self, ignores: &[String]) -> Result<Vec<FileEntry>, String> {
@@ -214,6 +248,10 @@ impl StorageDriver for NextcloudDriver {
 
     async fn test_connection(&self) -> Result<String, String> {
         self.client()?.test_connection().await
+    }
+
+    async fn list_dir_children(&self, rel_dir: &str) -> Result<Vec<DirChild>, String> {
+        self.client()?.list_dir_children(rel_dir).await
     }
 
     async fn list_subdirs(&self, rel_dir: &str) -> Result<Vec<String>, String> {
@@ -326,6 +364,14 @@ pub async fn list_endpoint_subdirs(
     driver.list_subdirs(rel_dir).await
 }
 
+pub async fn list_endpoint_dir_children(
+    endpoint: &Endpoint,
+    rel_dir: &str,
+) -> Result<Vec<DirChild>, String> {
+    let driver = build_driver(endpoint)?;
+    driver.list_dir_children(rel_dir).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +393,12 @@ mod tests {
         assert_eq!(top, vec!["alpha", "beta"]);
         let sub = rt.block_on(drv.list_subdirs("beta")).unwrap();
         assert_eq!(sub, vec!["nested"]);
+
+        let children = rt.block_on(drv.list_dir_children("")).unwrap();
+        assert_eq!(children.len(), 3);
+        assert!(children[0].is_dir && children[0].name == "alpha");
+        assert!(children[1].is_dir && children[1].name == "beta");
+        assert!(!children[2].is_dir && children[2].name == "file.txt" && children[2].size == 2);
 
         let _ = std::fs::remove_dir_all(&root);
     }

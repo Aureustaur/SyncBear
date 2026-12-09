@@ -2,7 +2,7 @@ use crate::credentials::{
     get_gdrive_oauth_client, get_gdrive_refresh_token, get_gdrive_token, set_gdrive_oauth_client,
     set_gdrive_refresh_token, set_gdrive_token,
 };
-use crate::providers::{FileEntry, StorageDriver};
+use crate::providers::{DirChild, FileEntry, StorageDriver};
 use crate::timeparse::parse_rfc3339_to_epoch_ms;
 use crate::{build_http_client, matches_ignore, temp_path_for, BufferPool};
 use async_trait::async_trait;
@@ -391,7 +391,7 @@ impl StorageDriver for GoogleDriveDriver {
         Ok(format!("Connected to Google Drive ({user_desc})"))
     }
 
-    async fn list_subdirs(&self, rel_dir: &str) -> Result<Vec<String>, String> {
+    async fn list_dir_children(&self, rel_dir: &str) -> Result<Vec<DirChild>, String> {
         let base_id = if let Some(id) = &self.folder_id {
             id.clone()
         } else if self.remote_path.is_empty() {
@@ -412,15 +412,31 @@ impl StorageDriver for GoogleDriveDriver {
             }
         };
 
-        let mut dirs = Vec::new();
+        let mut children = Vec::new();
         let mut page_token: Option<String> = None;
         loop {
             let page = self
                 .list_folder_page(&target_id, page_token.as_deref())
                 .await?;
             for item in page.files {
-                if item.mime_type.as_deref() == Some(FOLDER_MIME) {
-                    dirs.push(item.name);
+                let mime = item.mime_type.as_deref().unwrap_or("");
+                if mime == FOLDER_MIME {
+                    children.push(DirChild {
+                        name: item.name,
+                        is_dir: true,
+                        size: 0,
+                    });
+                } else if !mime.starts_with(GOOGLE_APPS_PREFIX) {
+                    let size = item
+                        .size
+                        .as_deref()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    children.push(DirChild {
+                        name: item.name,
+                        is_dir: false,
+                        size,
+                    });
                 }
             }
             match page.next_page_token {
@@ -428,9 +444,18 @@ impl StorageDriver for GoogleDriveDriver {
                 _ => break,
             }
         }
-        dirs.sort();
-        dirs.dedup();
-        Ok(dirs)
+        children.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+        children.dedup_by(|a, b| a.name == b.name && a.is_dir == b.is_dir);
+        Ok(children)
+    }
+
+    async fn list_subdirs(&self, rel_dir: &str) -> Result<Vec<String>, String> {
+        let children = self.list_dir_children(rel_dir).await?;
+        Ok(children
+            .into_iter()
+            .filter(|c| c.is_dir)
+            .map(|c| c.name)
+            .collect())
     }
 
     async fn list_files(&self, ignores: &[String]) -> Result<Vec<FileEntry>, String> {

@@ -1,4 +1,5 @@
 use crate::credentials::{get_nextcloud_password, set_nextcloud_password};
+use crate::providers::DirChild;
 use crate::timeparse::parse_rfc2822_to_epoch_ms;
 use crate::{matches_ignore, temp_path_for, BufferPool};
 use bytes::Bytes;
@@ -167,7 +168,7 @@ impl NextcloudClient {
         }
     }
 
-    pub async fn list_subdirs(&self, rel_dir: &str) -> Result<Vec<String>, String> {
+    pub async fn list_dir_children(&self, rel_dir: &str) -> Result<Vec<DirChild>, String> {
         let base_parsed = Url::parse(&self.base_url).map_err(|e| e.to_string())?;
         let base_path_prefix = base_parsed.path().trim_end_matches('/');
         let dav_prefix = if base_path_prefix.is_empty() {
@@ -177,15 +178,33 @@ impl NextcloudClient {
         };
         let clean_dir = normalize_rel_path(rel_dir);
         let entries = self.propfind_dir(&clean_dir, &dav_prefix).await?;
-        let mut dirs: Vec<String> = entries
+        let mut children: Vec<DirChild> = entries
             .into_iter()
-            .filter(|e| e.is_dir && !e.rel_path.is_empty() && e.rel_path != clean_dir)
-            .filter_map(|e| e.rel_path.rsplit('/').next().map(|s| s.to_string()))
-            .filter(|s| !s.is_empty())
+            .filter(|e| !e.rel_path.is_empty() && e.rel_path != clean_dir)
+            .filter_map(|e| {
+                let name = e.rel_path.rsplit('/').next()?.to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                Some(DirChild {
+                    name,
+                    is_dir: e.is_dir,
+                    size: e.size,
+                })
+            })
             .collect();
-        dirs.sort();
-        dirs.dedup();
-        Ok(dirs)
+        children.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+        children.dedup_by(|a, b| a.name == b.name && a.is_dir == b.is_dir);
+        Ok(children)
+    }
+
+    pub async fn list_subdirs(&self, rel_dir: &str) -> Result<Vec<String>, String> {
+        let children = self.list_dir_children(rel_dir).await?;
+        Ok(children
+            .into_iter()
+            .filter(|c| c.is_dir)
+            .map(|c| c.name)
+            .collect())
     }
 
     pub async fn list_remote(&self, ignores: &[String]) -> Result<Vec<NextcloudEntry>, String> {

@@ -37,6 +37,7 @@ fn collect_watched_roots(pairs: &[SyncPair]) -> Vec<WatchedRoot> {
         if !pair.enabled {
             continue;
         }
+        let ignores = pair.effective_ignore_patterns();
         for ep in [&pair.source, &pair.target] {
             match ep {
                 Endpoint::Local { path } => {
@@ -45,7 +46,7 @@ fn collect_watched_roots(pairs: &[SyncPair]) -> Vec<WatchedRoot> {
                         roots.push(WatchedRoot {
                             pair_id: pair.id.clone(),
                             root: expanded,
-                            ignores: pair.ignore_patterns.clone(),
+                            ignores: ignores.clone(),
                         });
                     }
                 }
@@ -54,7 +55,7 @@ fn collect_watched_roots(pairs: &[SyncPair]) -> Vec<WatchedRoot> {
                     roots.push(WatchedRoot {
                         pair_id: pair.id.clone(),
                         root: expanded,
-                        ignores: pair.ignore_patterns.clone(),
+                        ignores: ignores.clone(),
                     });
                 }
                 _ => {}

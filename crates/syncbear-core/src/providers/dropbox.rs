@@ -1,5 +1,5 @@
 use crate::credentials::get_dropbox_token;
-use crate::providers::{FileEntry, StorageDriver};
+use crate::providers::{DirChild, FileEntry, StorageDriver};
 use crate::BufferPool;
 use async_trait::async_trait;
 use std::path::Path;
@@ -43,6 +43,10 @@ impl StorageDriver for DropboxDriver {
     }
 
     async fn test_connection(&self) -> Result<String, String> {
+        Err(self.unconfigured_err())
+    }
+
+    async fn list_dir_children(&self, _rel_dir: &str) -> Result<Vec<DirChild>, String> {
         Err(self.unconfigured_err())
     }
 

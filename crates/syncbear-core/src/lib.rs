@@ -9,7 +9,8 @@ pub use engine::{
     run_sync_pair_async_with_progress, SyncPlanPreview, SyncProgress,
 };
 pub use providers::{
-    build_driver, list_endpoint_subdirs, test_endpoint_connection, FileEntry, StorageDriver,
+    build_driver, list_endpoint_dir_children, list_endpoint_subdirs, test_endpoint_connection,
+    DirChild, FileEntry, StorageDriver,
 };
 pub use watcher::{start_pair_watcher, PairWatcherHandle};
 
@@ -327,6 +328,46 @@ pub struct SyncPair {
     pub target: Endpoint,
     pub db_path_override: Option<PathBuf>,
     pub ignore_patterns: Vec<String>,
+    #[serde(default)]
+    pub excluded_paths: Vec<String>,
+}
+
+impl SyncPair {
+    /// Combined ignore patterns including selective-sync excluded paths (`path:<rel>`).
+    pub fn effective_ignore_patterns(&self) -> Vec<String> {
+        let mut combined = self.ignore_patterns.clone();
+        for raw in &self.excluded_paths {
+            let norm = normalize_rel_path(raw);
+            if !norm.is_empty() {
+                combined.push(format!("path:{norm}"));
+            }
+        }
+        combined
+    }
+}
+
+/// Normalize a relative path (`\` -> `/`, trimmed of whitespace and leading/trailing `/`).
+pub fn normalize_rel_path(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Check whether `rel_path` matches or sits inside any path in `excluded_paths`.
+pub fn is_path_excluded(rel_path: &str, excluded_paths: &[String]) -> bool {
+    let norm_rel = normalize_rel_path(rel_path);
+    if norm_rel.is_empty() {
+        return false;
+    }
+    excluded_paths.iter().any(|raw| {
+        let norm_ex = normalize_rel_path(raw);
+        !norm_ex.is_empty()
+            && (norm_rel == norm_ex || norm_rel.starts_with(&format!("{norm_ex}/")))
+    })
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -728,16 +769,24 @@ pub fn is_autostart_installed() -> bool {
 }
 
 pub fn matches_ignore(rel_path: &str, patterns: &[String]) -> bool {
-    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let norm_rel = normalize_rel_path(rel_path);
+    let file_name = norm_rel.rsplit('/').next().unwrap_or(&norm_rel);
     if file_name.ends_with(".syncbear-tmp") {
         return true;
     }
     for pat in patterns {
-        if let Some(ext) = pat.strip_prefix("*.") {
-            if rel_path.ends_with(&format!(".{ext}")) {
+        if let Some(prefix_raw) = pat.strip_prefix("path:") {
+            let prefix = normalize_rel_path(prefix_raw);
+            if !prefix.is_empty()
+                && (norm_rel == prefix || norm_rel.starts_with(&format!("{prefix}/")))
+            {
                 return true;
             }
-        } else if !pat.is_empty() && rel_path.contains(pat) {
+        } else if let Some(ext) = pat.strip_prefix("*.") {
+            if norm_rel.ends_with(&format!(".{ext}")) {
+                return true;
+            }
+        } else if !pat.is_empty() && norm_rel.contains(pat) {
             return true;
         }
     }
@@ -958,10 +1007,11 @@ pub fn run_local_or_nas_pair_with_budget(
         std::fs::create_dir_all(&dst_root).map_err(|e| e.to_string())?;
     }
 
+    let effective_ignores = pair.effective_ignore_patterns();
     let pool = BufferPool::from_budget(budget)?;
-    let src_files = collect_local_files(&src_root, &pair.ignore_patterns)
+    let src_files = collect_local_files(&src_root, &effective_ignores)
         .map_err(|e| format!("scan source {}: {e}", src_root.display()))?;
-    let dst_files = collect_local_files(&dst_root, &pair.ignore_patterns)
+    let dst_files = collect_local_files(&dst_root, &effective_ignores)
         .map_err(|e| format!("scan target {}: {e}", dst_root.display()))?;
     let baselines = load_pair_file_states(conn, &pair.id).map_err(|e| e.to_string())?;
 
@@ -974,6 +1024,12 @@ pub fn run_local_or_nas_pair_with_budget(
     let mut ops = Vec::new();
 
     for rel in all_paths {
+        if is_path_excluded(&rel, &pair.excluded_paths) {
+            if baselines.contains_key(&rel) {
+                ops.push(PlannedOp::PruneBaseline { rel_path: rel });
+            }
+            continue;
+        }
         let src = src_files.get(&rel);
         let dst = dst_files.get(&rel);
         let base = baselines.get(&rel).and_then(baseline_synced);
@@ -1482,6 +1538,7 @@ mod tests {
             target: Endpoint::Local { path: dst },
             db_path_override: None,
             ignore_patterns: vec!["*.tmp".into()],
+            excluded_paths: vec![],
         }
     }
 
@@ -1620,6 +1677,7 @@ mod tests {
             },
             db_path_override: None,
             ignore_patterns: vec![],
+            excluded_paths: vec![],
         };
         let report =
             run_local_or_nas_pair_with_budget(&conn, &pair, &RamBudget::default()).unwrap();
@@ -1628,5 +1686,15 @@ mod tests {
         assert!(src.join("precious.txt").exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_is_path_excluded_boundaries() {
+        let excluded = vec!["/Photos/".to_string(), "Work/Archive".to_string()];
+        assert!(is_path_excluded("Photos", &excluded));
+        assert!(is_path_excluded("Photos/2026/img.jpg", &excluded));
+        assert!(!is_path_excluded("Photos2/img.jpg", &excluded));
+        assert!(is_path_excluded("Work/Archive/old.zip", &excluded));
+        assert!(!is_path_excluded("Work/Current/new.md", &excluded));
     }
 }

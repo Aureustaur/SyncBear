@@ -1,8 +1,8 @@
 use crate::providers::{build_driver, FileEntry, StorageDriver};
 use crate::{
-    conflict_path_for, delete_file_state, now_epoch_secs, open_state_db, upsert_synced_state,
-    BaselineState, BufferPool, RamBudget, SyncDirection, SyncPair, SyncReport,
-    load_pair_file_states,
+    conflict_path_for, delete_file_state, is_path_excluded, load_pair_file_states,
+    now_epoch_secs, open_state_db, upsert_synced_state, BaselineState, BufferPool, RamBudget,
+    SyncDirection, SyncPair, SyncReport,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -412,9 +412,10 @@ async fn plan_pair_ops(
     src_driver.check_ready().await?;
     dst_driver.check_ready().await?;
 
+    let effective_ignores = pair.effective_ignore_patterns();
     let (src_vec, dst_vec) = futures_util::try_join!(
-        src_driver.list_files(&pair.ignore_patterns),
-        dst_driver.list_files(&pair.ignore_patterns)
+        src_driver.list_files(&effective_ignores),
+        dst_driver.list_files(&effective_ignores)
     )?;
 
     let src_map: HashMap<String, FileEntry> = src_vec
@@ -447,6 +448,12 @@ async fn plan_pair_ops(
     let mut ops = Vec::new();
 
     for rel in all_paths {
+        if is_path_excluded(&rel, &pair.excluded_paths) {
+            if baselines.contains_key(&rel) {
+                ops.push(EngineOp::PruneBaseline { rel_path: rel });
+            }
+            continue;
+        }
         let src = src_map.get(&rel);
         let dst = dst_map.get(&rel);
         let base = baselines.get(&rel).and_then(baseline_synced);
@@ -983,6 +990,7 @@ mod tests {
             target: Endpoint::Local { path: dst.clone() },
             db_path_override: None,
             ignore_patterns: vec![],
+            excluded_paths: vec![],
         };
         let r = run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
         assert_eq!(r.uploaded, 1);
@@ -1000,6 +1008,7 @@ mod tests {
             },
             db_path_override: None,
             ignore_patterns: vec![],
+            excluded_paths: vec![],
         };
         let err = run_sync_pair(&db, &dbx_pair, &RamBudget::default()).unwrap_err();
         assert!(err.contains("Dropbox driver not yet configured"));
@@ -1028,6 +1037,7 @@ mod tests {
             target: Endpoint::Local { path: dst.clone() },
             db_path_override: None,
             ignore_patterns: vec![],
+            excluded_paths: vec![],
         };
 
         let preview = preview_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
@@ -1036,6 +1046,61 @@ mod tests {
         assert!(!dst.join("to_upload.txt").exists());
         assert!(!src.join("to_download.txt").exists());
         assert!(!db.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_selective_sync_excludes_without_deleting() {
+        let root = std::env::temp_dir().join(format!("syncbear-selective-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let db = root.join("state.db");
+        std::fs::create_dir_all(src.join("keep")).unwrap();
+        std::fs::create_dir_all(src.join("skip")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("keep/a.txt"), b"keep v1").unwrap();
+        std::fs::write(src.join("skip/b.txt"), b"skip v1").unwrap();
+
+        let mut pair = SyncPair {
+            id: "sel-1".into(),
+            name: "Selective Pair".into(),
+            enabled: true,
+            direction: SyncDirection::Bidirectional,
+            source: Endpoint::Local { path: src.clone() },
+            target: Endpoint::Local { path: dst.clone() },
+            db_path_override: None,
+            ignore_patterns: vec![],
+            excluded_paths: vec![],
+        };
+
+        // Initial full sync copies both folders.
+        let r1 = run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
+        assert_eq!(r1.uploaded, 2);
+        assert!(dst.join("skip/b.txt").exists());
+
+        // Exclude "skip": modify source file and add new remote file inside "skip".
+        pair.excluded_paths = vec!["skip".into()];
+        std::fs::write(src.join("keep/a.txt"), b"keep v2 modified").unwrap();
+        std::fs::write(src.join("skip/b.txt"), b"skip local edit").unwrap();
+        std::fs::write(dst.join("skip/remote_only.txt"), b"must stay untouched").unwrap();
+
+        let r2 = run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
+        assert_eq!(r2.uploaded, 1); // only keep/a.txt
+        assert_eq!(r2.downloaded, 0);
+        assert_eq!(r2.deleted_local, 0);
+        assert_eq!(r2.deleted_remote, 0);
+        assert_eq!(std::fs::read(dst.join("keep/a.txt")).unwrap(), b"keep v2 modified");
+        assert_eq!(std::fs::read(dst.join("skip/b.txt")).unwrap(), b"skip v1");
+        assert!(dst.join("skip/remote_only.txt").exists());
+        assert!(!src.join("skip/remote_only.txt").exists());
+
+        // Re-include "skip": remote_only.txt should now download cleanly.
+        pair.excluded_paths.clear();
+        let r3 = run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
+        assert_eq!(r3.downloaded, 1);
+        assert!(src.join("skip/remote_only.txt").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }
