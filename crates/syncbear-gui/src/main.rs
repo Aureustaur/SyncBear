@@ -3,6 +3,7 @@ mod dialogs;
 mod notify;
 mod runner;
 mod selective;
+mod single_instance;
 mod theme;
 mod tray;
 
@@ -15,6 +16,7 @@ use runner::{spawn_runner, PairRunState, RunnerCommand, RunnerHandle, RunnerSnap
 use selective::{
     format_bytes, has_excluded_descendant, is_node_checked, toggle_node_selection, ItemPresence,
 };
+use single_instance::InstanceEvent;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -87,6 +89,7 @@ struct SyncBearGui {
     runner: RunnerHandle,
     tray_rx: Receiver<TrayEvent>,
     tray_handle: Option<TrayController>,
+    instance_rx: Option<Receiver<InstanceEvent>>,
     dialog_tx: mpsc::Sender<DialogResult>,
     dialog_rx: Receiver<DialogResult>,
     logo_texture: Option<egui::TextureHandle>,
@@ -111,6 +114,7 @@ impl SyncBearGui {
         let runner = spawn_runner(cfg.clone(), cc.egui_ctx.clone());
         let (tray_tx, tray_rx) = mpsc::channel();
         let tray_handle = spawn_tray(tray_tx, cc.egui_ctx.clone());
+        let instance_rx = single_instance::start_listener(cc.egui_ctx.clone());
         let (dialog_tx, dialog_rx) = mpsc::channel();
         let logo_texture = assets::load_logo_color_image().map(|img| {
             cc.egui_ctx
@@ -164,6 +168,7 @@ impl SyncBearGui {
             runner,
             tray_rx,
             tray_handle,
+            instance_rx,
             dialog_tx,
             dialog_rx,
             logo_texture,
@@ -557,6 +562,14 @@ impl SyncBearGui {
             }
             Err(e) => self.status_msg = format!("Error: {e}"),
         }
+    }
+
+    /// Un-hide, restore, and focus the window (tray click or a second launch).
+    fn show_window(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.hidden_to_tray = false;
     }
 
     fn draw_header(&mut self, ui: &mut egui::Ui, snapshot: &RunnerSnapshot, ctx: &egui::Context) {
@@ -2094,10 +2107,7 @@ impl eframe::App for SyncBearGui {
         while let Ok(ev) = self.tray_rx.try_recv() {
             match ev {
                 TrayEvent::Show => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    self.hidden_to_tray = false;
+                    self.show_window(&ctx);
                 }
                 TrayEvent::SyncAll => {
                     let _ = self.runner.cmd_tx.send(RunnerCommand::SyncAll);
@@ -2133,6 +2143,17 @@ impl eframe::App for SyncBearGui {
             } else {
                 let _ = self.runner.cmd_tx.send(RunnerCommand::Shutdown);
             }
+        }
+
+        let mut instance_show = false;
+        if let Some(rx) = &self.instance_rx {
+            while rx.try_recv().is_ok() {
+                instance_show = true;
+            }
+        }
+        if instance_show {
+            self.show_window(&ctx);
+            self.status_msg = "Brought to front by another launch".into();
         }
 
         egui::Panel::top("syncbear_header")
@@ -2367,6 +2388,10 @@ fn endpoint_label(ep: &Endpoint) -> String {
 }
 
 fn main() -> eframe::Result {
+    if single_instance::notify_existing() {
+        println!("SyncBear is already running. Brought the open window to the front.");
+        return Ok(());
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([820.0, 620.0])
         .with_min_inner_size([640.0, 460.0]);
