@@ -55,7 +55,10 @@ mod platform {
         }
 
         fn icon_name(&self) -> String {
-            "syncbear".into()
+            // Plasma prefers IconName over IconPixmap when the name exists
+            // (statusnotifieritemsource.cpp), so the name is sent only for idle.
+            // An empty name makes the host use the state pixmap instead.
+            icon_name_for(self.status)
         }
 
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -105,6 +108,13 @@ mod platform {
                 }
                 .into(),
             ]
+        }
+    }
+
+    pub fn icon_name_for(status: TrayStatus) -> String {
+        match status {
+            TrayStatus::Idle => "syncbear".to_string(),
+            TrayStatus::Syncing | TrayStatus::Error => String::new(),
         }
     }
 
@@ -164,6 +174,14 @@ pub use platform::{spawn_tray, TrayController};
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    #[test]
+    fn icon_name_is_empty_for_state_icons() {
+        use super::TrayStatus;
+        assert_eq!(super::platform::icon_name_for(TrayStatus::Idle), "syncbear");
+        assert!(super::platform::icon_name_for(TrayStatus::Syncing).is_empty());
+        assert!(super::platform::icon_name_for(TrayStatus::Error).is_empty());
+    }
+
     #[test]
     fn state_icons_decode_to_64px_argb() {
         let sets = [
