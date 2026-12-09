@@ -4,16 +4,16 @@ use eframe::egui;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use syncbear_core::providers::dropbox::DropboxDriver;
 use syncbear_core::providers::gdrive::{oauth2_loopback_sign_in, GoogleDriveDriver};
 use syncbear_core::providers::nextcloud::{login_flow_v2_interactive, NextcloudClient};
 use syncbear_core::providers::StorageDriver;
 use syncbear_core::timeparse::format_utc_compact;
 use syncbear_core::{
-    cleanup_deselected_local_only, list_endpoint_dir_children, list_endpoint_subdirs,
-    preview_sync_pair_async_with_guard, resolve_conflict, run_sync_pair_async_with_options,
-    scan_pair_conflicts, start_pair_watcher, test_endpoint_connection, AppConfig, BufferPool,
-    ConflictRecord, ConflictResolution, DeletePolicy, DirChild, Endpoint, SyncPair,
-    SyncPlanPreview, SyncProgress, SyncReport,
+    build_driver, cleanup_deselected_local_only, preview_sync_pair_async_with_guard,
+    resolve_conflict, run_sync_pair_async_with_options, scan_pair_conflicts, start_pair_watcher,
+    AppConfig, BufferPool, ConflictRecord, ConflictResolution, DeletePolicy, DirChild, Endpoint,
+    SyncPair, SyncPlanPreview, SyncProgress, SyncReport,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -104,12 +104,14 @@ pub enum RunnerCommand {
         endpoint: Endpoint,
         nc_password: Option<String>,
         gdrive_token: Option<String>,
+        dropbox_token: Option<String>,
     },
     ListRemoteDirs {
         endpoint: Endpoint,
         rel_dir: String,
         nc_password: Option<String>,
         gdrive_token: Option<String>,
+        dropbox_token: Option<String>,
     },
     ListSelectiveChildren {
         source_endpoint: Endpoint,
@@ -117,6 +119,7 @@ pub enum RunnerCommand {
         rel_dir: String,
         nc_password: Option<String>,
         gdrive_token: Option<String>,
+        dropbox_token: Option<String>,
     },
     ClearSelectiveCache,
     ApplySelectiveLocalCleanup {
@@ -300,6 +303,7 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                     endpoint,
                                     nc_password,
                                     gdrive_token,
+                                    dropbox_token,
                                 }) => {
                                     status_tx.send_modify(|s| {
                                         s.testing_connection = true;
@@ -311,6 +315,7 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                         &endpoint,
                                         nc_password,
                                         gdrive_token,
+                                        dropbox_token,
                                     )
                                     .await;
                                     status_tx.send_modify(|s| {
@@ -324,6 +329,7 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                     rel_dir,
                                     nc_password,
                                     gdrive_token,
+                                    dropbox_token,
                                 }) => {
                                     let clean_path = rel_dir.trim_matches('/').to_string();
                                     status_tx.send_modify(|s| {
@@ -338,6 +344,7 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                         &clean_path,
                                         nc_password,
                                         gdrive_token,
+                                        dropbox_token,
                                     )
                                     .await;
                                     status_tx.send_modify(|s| {
@@ -445,6 +452,7 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                     rel_dir,
                                     nc_password,
                                     gdrive_token,
+                                    dropbox_token,
                                 }) => {
                                     let clean_dir = rel_dir.trim_matches('/').to_string();
                                     status_tx.send_modify(|s| {
@@ -453,15 +461,21 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                     });
                                     ctx.request_repaint();
 
-                                    let local_res =
-                                        list_endpoint_dir_children(&source_endpoint, &clean_dir)
-                                            .await
-                                            .unwrap_or_default();
+                                    let local_res = list_dir_children_with_override(
+                                        &source_endpoint,
+                                        &clean_dir,
+                                        None,
+                                        None,
+                                        None,
+                                    )
+                                    .await
+                                    .unwrap_or_default();
                                     let remote_res = list_dir_children_with_override(
                                         &target_endpoint,
                                         &clean_dir,
                                         nc_password,
                                         gdrive_token,
+                                        dropbox_token,
                                     )
                                     .await;
                                     status_tx.send_modify(|s| {
@@ -606,11 +620,25 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
     }
 }
 
-async fn test_endpoint_with_override(
+enum OverrideOp {
+    TestConnection,
+    ListSubdirs(String),
+    ListDirChildren(String),
+}
+
+enum OverrideResult {
+    Text(String),
+    Subdirs(Vec<String>),
+    Children(Vec<DirChild>),
+}
+
+async fn run_endpoint_override(
     endpoint: &Endpoint,
+    op: OverrideOp,
     nc_password: Option<String>,
     gdrive_token: Option<String>,
-) -> Result<String, String> {
+    dropbox_token: Option<String>,
+) -> Result<OverrideResult, String> {
     if let (
         Endpoint::Nextcloud {
             base_url,
@@ -618,29 +646,95 @@ async fn test_endpoint_with_override(
             username,
         },
         Some(pw),
-    ) = (endpoint, nc_password.filter(|p| !p.is_empty()))
+    ) = (endpoint, nc_password.as_deref().filter(|p| !p.is_empty()))
     {
-        let client = NextcloudClient::with_password(base_url, remote_path, username, pw)?;
-        return client.test_connection().await;
+        let client = NextcloudClient::with_password(base_url, remote_path, username, pw.to_string())?;
+        return match op {
+            OverrideOp::TestConnection => Ok(OverrideResult::Text(client.test_connection().await?)),
+            OverrideOp::ListSubdirs(rel) => Ok(OverrideResult::Subdirs(client.list_subdirs(&rel).await?)),
+            OverrideOp::ListDirChildren(rel) => {
+                Ok(OverrideResult::Children(client.list_dir_children(&rel).await?))
+            }
+        };
     }
+
     if let (
-        Endpoint::GoogleDrive {
-            folder_id,
+        Endpoint::WebDav {
+            url,
             remote_path,
-            account_label,
+            username,
         },
-        Some(tok),
-    ) = (endpoint, gdrive_token.filter(|t| !t.is_empty()))
+        Some(pw),
+    ) = (endpoint, nc_password.as_deref().filter(|p| !p.is_empty()))
     {
-        let drv = GoogleDriveDriver::with_token(
+        let client =
+            NextcloudClient::webdav_with_password(url, remote_path, username, pw.to_string())?;
+        return match op {
+            OverrideOp::TestConnection => Ok(OverrideResult::Text(client.test_connection().await?)),
+            OverrideOp::ListSubdirs(rel) => Ok(OverrideResult::Subdirs(client.list_subdirs(&rel).await?)),
+            OverrideOp::ListDirChildren(rel) => {
+                Ok(OverrideResult::Children(client.list_dir_children(&rel).await?))
+            }
+        };
+    }
+
+    let drv: Box<dyn StorageDriver> = match (endpoint, gdrive_token, dropbox_token) {
+        (
+            Endpoint::GoogleDrive {
+                folder_id,
+                remote_path,
+                account_label,
+            },
+            Some(tok),
+            _,
+        ) if !tok.is_empty() => Box::new(GoogleDriveDriver::with_token(
             folder_id.clone(),
             remote_path.clone(),
             account_label.clone(),
             Some(tok),
-        )?;
-        return drv.test_connection().await;
+        )?),
+        (
+            Endpoint::Dropbox {
+                root_path,
+                account_label,
+            },
+            _,
+            Some(tok),
+        ) if !tok.is_empty() => Box::new(DropboxDriver::with_token(
+            root_path.clone(),
+            account_label.clone(),
+            Some(tok),
+        )),
+        _ => build_driver(endpoint)?,
+    };
+
+    match op {
+        OverrideOp::TestConnection => Ok(OverrideResult::Text(drv.test_connection().await?)),
+        OverrideOp::ListSubdirs(rel) => Ok(OverrideResult::Subdirs(drv.list_subdirs(&rel).await?)),
+        OverrideOp::ListDirChildren(rel) => {
+            Ok(OverrideResult::Children(drv.list_dir_children(&rel).await?))
+        }
     }
-    test_endpoint_connection(endpoint).await
+}
+
+async fn test_endpoint_with_override(
+    endpoint: &Endpoint,
+    nc_password: Option<String>,
+    gdrive_token: Option<String>,
+    dropbox_token: Option<String>,
+) -> Result<String, String> {
+    match run_endpoint_override(
+        endpoint,
+        OverrideOp::TestConnection,
+        nc_password,
+        gdrive_token,
+        dropbox_token,
+    )
+    .await?
+    {
+        OverrideResult::Text(s) => Ok(s),
+        _ => unreachable!(),
+    }
 }
 
 async fn list_remote_with_override(
@@ -648,37 +742,20 @@ async fn list_remote_with_override(
     rel_dir: &str,
     nc_password: Option<String>,
     gdrive_token: Option<String>,
+    dropbox_token: Option<String>,
 ) -> Result<Vec<String>, String> {
-    if let (
-        Endpoint::Nextcloud {
-            base_url,
-            remote_path,
-            username,
-        },
-        Some(pw),
-    ) = (endpoint, nc_password.filter(|p| !p.is_empty()))
+    match run_endpoint_override(
+        endpoint,
+        OverrideOp::ListSubdirs(rel_dir.to_string()),
+        nc_password,
+        gdrive_token,
+        dropbox_token,
+    )
+    .await?
     {
-        let client = NextcloudClient::with_password(base_url, remote_path, username, pw)?;
-        return client.list_subdirs(rel_dir).await;
+        OverrideResult::Subdirs(v) => Ok(v),
+        _ => unreachable!(),
     }
-    if let (
-        Endpoint::GoogleDrive {
-            folder_id,
-            remote_path,
-            account_label,
-        },
-        Some(tok),
-    ) = (endpoint, gdrive_token.filter(|t| !t.is_empty()))
-    {
-        let drv = GoogleDriveDriver::with_token(
-            folder_id.clone(),
-            remote_path.clone(),
-            account_label.clone(),
-            Some(tok),
-        )?;
-        return drv.list_subdirs(rel_dir).await;
-    }
-    list_endpoint_subdirs(endpoint, rel_dir).await
 }
 
 async fn list_dir_children_with_override(
@@ -686,37 +763,20 @@ async fn list_dir_children_with_override(
     rel_dir: &str,
     nc_password: Option<String>,
     gdrive_token: Option<String>,
+    dropbox_token: Option<String>,
 ) -> Result<Vec<DirChild>, String> {
-    if let (
-        Endpoint::Nextcloud {
-            base_url,
-            remote_path,
-            username,
-        },
-        Some(pw),
-    ) = (endpoint, nc_password.filter(|p| !p.is_empty()))
+    match run_endpoint_override(
+        endpoint,
+        OverrideOp::ListDirChildren(rel_dir.to_string()),
+        nc_password,
+        gdrive_token,
+        dropbox_token,
+    )
+    .await?
     {
-        let client = NextcloudClient::with_password(base_url, remote_path, username, pw)?;
-        return client.list_dir_children(rel_dir).await;
+        OverrideResult::Children(v) => Ok(v),
+        _ => unreachable!(),
     }
-    if let (
-        Endpoint::GoogleDrive {
-            folder_id,
-            remote_path,
-            account_label,
-        },
-        Some(tok),
-    ) = (endpoint, gdrive_token.filter(|t| !t.is_empty()))
-    {
-        let drv = GoogleDriveDriver::with_token(
-            folder_id.clone(),
-            remote_path.clone(),
-            account_label.clone(),
-            Some(tok),
-        )?;
-        return drv.list_dir_children(rel_dir).await;
-    }
-    list_endpoint_dir_children(endpoint, rel_dir).await
 }
 
 async fn run_all_pairs(

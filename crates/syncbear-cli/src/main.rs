@@ -117,13 +117,26 @@ fn run_wizard(force_advanced: bool) {
     let pair_name = prompt_line("Sync pair name", "Nextcloud Docs");
     let local_path = expand_tilde(&PathBuf::from(prompt_line("Local folder path", "~/SyncBear/Docs")));
 
-    println!("Target type: 1=nextcloud  2=dropbox  3=google_drive  4=nas_smb  5=local");
-    let kind = prompt_line("Choose target (1-5)", "1");
+    println!("Target type: 1=nextcloud  2=dropbox  3=google_drive  4=nas_smb  5=local  6=webdav");
+    let kind = prompt_line("Choose target (1-6)", "1");
     let target = match kind.as_str() {
-        "2" => Endpoint::Dropbox {
-            root_path: prompt_line("Dropbox folder path", "/SyncBear"),
-            account_label: None,
-        },
+        "2" => {
+            let root_path = prompt_line("Dropbox folder path", "/SyncBear");
+            let tok = prompt_line(
+                "Dropbox OAuth access token (saved in Secret Service; leave blank to use SYNCBEAR_DROPBOX_TOKEN)",
+                "",
+            );
+            if !tok.is_empty() {
+                match credentials::set_dropbox_token(None, &tok) {
+                    Ok(()) => println!("Saved Dropbox token in Secret Service keyring."),
+                    Err(e) => eprintln!("Warning: could not store Dropbox token in keyring: {e}"),
+                }
+            }
+            Endpoint::Dropbox {
+                root_path,
+                account_label: None,
+            }
+        }
         "3" => Endpoint::GoogleDrive {
             folder_id: None,
             remote_path: prompt_line("Google Drive folder path", "/SyncBear"),
@@ -137,6 +150,28 @@ fn run_wizard(force_advanced: bool) {
         "5" => Endpoint::Local {
             path: expand_tilde(&PathBuf::from(prompt_line("Secondary local path", "/tmp/syncbear-target"))),
         },
+        "6" => {
+            let url = prompt_line("WebDAV base URL (e.g. https://dav.example.com)", "https://dav.example.com");
+            let remote_path = prompt_line("Remote folder path", "/SyncBear");
+            let username = prompt_line("Username (leave empty if unauthenticated)", "");
+            if !username.is_empty() {
+                let pw = prompt_line(
+                    "WebDAV password (saved in Secret Service; leave blank to use SYNCBEAR_WEBDAV_PASSWORD)",
+                    "",
+                );
+                if !pw.is_empty() {
+                    match credentials::set_webdav_password(&url, &username, &pw) {
+                        Ok(()) => println!("Saved WebDAV password in Secret Service keyring."),
+                        Err(e) => eprintln!("Warning: could not store WebDAV password in keyring: {e}"),
+                    }
+                }
+            }
+            Endpoint::WebDav {
+                url,
+                remote_path,
+                username,
+            }
+        }
         _ => {
             let mut base_url = prompt_line("Nextcloud URL", "https://cloud.example.com");
             let remote_path = prompt_line("Remote folder path", "/SyncBear");

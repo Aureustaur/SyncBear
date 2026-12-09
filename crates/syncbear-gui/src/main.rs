@@ -68,6 +68,10 @@ struct SyncBearGui {
     nc_url: String,
     nc_user: String,
     nc_password: String,
+    webdav_url: String,
+    webdav_user: String,
+    webdav_password: String,
+    dropbox_token: String,
     gdrive_folder_id: String,
     gdrive_token: String,
     gdrive_client_id: String,
@@ -148,6 +152,10 @@ impl SyncBearGui {
             nc_url: "https://cloud.example.com".into(),
             nc_user: "aureus".into(),
             nc_password: String::new(),
+            webdav_url: "https://dav.example.com".into(),
+            webdav_user: String::new(),
+            webdav_password: String::new(),
+            dropbox_token: String::new(),
             gdrive_folder_id: String::new(),
             gdrive_token: String::new(),
             gdrive_client_id: String::new(),
@@ -187,6 +195,11 @@ impl SyncBearGui {
             4 => Endpoint::Local {
                 path: expand_tilde(&PathBuf::from(self.remote_or_mount.trim())),
             },
+            5 => Endpoint::WebDav {
+                url: self.webdav_url.trim().to_string(),
+                remote_path: self.remote_or_mount.trim().to_string(),
+                username: self.webdav_user.trim().to_string(),
+            },
             _ => Endpoint::Nextcloud {
                 base_url: self.nc_url.trim().to_string(),
                 remote_path: self.remote_or_mount.trim().to_string(),
@@ -213,6 +226,8 @@ impl SyncBearGui {
         self.wizard_ignore_text = "*.tmp\n*.part\n.DS_Store".into();
         self.wizard_poll_interval_input = "60".into();
         self.nc_password.clear();
+        self.webdav_password.clear();
+        self.dropbox_token.clear();
         self.gdrive_token.clear();
         self.show_wizard = true;
     }
@@ -266,18 +281,39 @@ impl SyncBearGui {
                 self.target_kind = 4;
                 self.remote_or_mount = path.to_string_lossy().to_string();
             }
+            Endpoint::WebDav {
+                url,
+                remote_path,
+                username,
+            } => {
+                self.target_kind = 5;
+                self.webdav_url = url;
+                self.webdav_user = username;
+                self.remote_or_mount = remote_path;
+            }
         }
         self.nc_password.clear();
+        self.webdav_password.clear();
+        self.dropbox_token.clear();
         self.gdrive_token.clear();
         self.show_wizard = true;
     }
 
     fn build_remote_root_endpoint(&self) -> Endpoint {
         match self.target_kind {
+            1 => Endpoint::Dropbox {
+                root_path: "/".into(),
+                account_label: None,
+            },
             2 => Endpoint::GoogleDrive {
                 folder_id: None,
                 remote_path: "/".into(),
                 account_label: None,
+            },
+            5 => Endpoint::WebDav {
+                url: self.webdav_url.trim().to_string(),
+                remote_path: "/".into(),
+                username: self.webdav_user.trim().to_string(),
             },
             _ => Endpoint::Nextcloud {
                 base_url: self.nc_url.trim().to_string(),
@@ -287,23 +323,34 @@ impl SyncBearGui {
         }
     }
 
-    fn request_remote_dir_list(&self, rel_dir: &str) {
-        let endpoint = self.build_remote_root_endpoint();
-        let nc_password = if self.target_kind == 0 && !self.nc_password.is_empty() {
-            Some(self.nc_password.clone())
-        } else {
-            None
+    fn wizard_override_creds(&self) -> (Option<String>, Option<String>, Option<String>) {
+        let nc_pw = match self.target_kind {
+            0 if !self.nc_password.is_empty() => Some(self.nc_password.clone()),
+            5 if !self.webdav_password.is_empty() => Some(self.webdav_password.clone()),
+            _ => None,
         };
-        let gdrive_token = if self.target_kind == 2 && !self.gdrive_token.is_empty() {
+        let gd_tok = if self.target_kind == 2 && !self.gdrive_token.is_empty() {
             Some(self.gdrive_token.clone())
         } else {
             None
         };
+        let dbx_tok = if self.target_kind == 1 && !self.dropbox_token.is_empty() {
+            Some(self.dropbox_token.clone())
+        } else {
+            None
+        };
+        (nc_pw, gd_tok, dbx_tok)
+    }
+
+    fn request_remote_dir_list(&self, rel_dir: &str) {
+        let endpoint = self.build_remote_root_endpoint();
+        let (nc_password, gdrive_token, dropbox_token) = self.wizard_override_creds();
         let _ = self.runner.cmd_tx.send(RunnerCommand::ListRemoteDirs {
             endpoint,
             rel_dir: rel_dir.to_string(),
             nc_password,
             gdrive_token,
+            dropbox_token,
         });
     }
 
@@ -328,40 +375,33 @@ impl SyncBearGui {
         self.request_selective_children("");
     }
 
-    fn selective_endpoints_and_creds(&self) -> (Endpoint, Endpoint, Option<String>, Option<String>) {
+    fn selective_endpoints_and_creds(
+        &self,
+    ) -> (Endpoint, Endpoint, Option<String>, Option<String>, Option<String>) {
         match self.selective_target {
             SelectiveTarget::Wizard => {
                 let src = Endpoint::Local {
                     path: expand_tilde(&PathBuf::from(self.local_dir.trim())),
                 };
                 let dst = self.build_wizard_target();
-                let nc_pw = if self.target_kind == 0 && !self.nc_password.is_empty() {
-                    Some(self.nc_password.clone())
-                } else {
-                    None
-                };
-                let gd_tok = if self.target_kind == 2 && !self.gdrive_token.is_empty() {
-                    Some(self.gdrive_token.clone())
-                } else {
-                    None
-                };
-                (src, dst, nc_pw, gd_tok)
+                let (nc_pw, gd_tok, dbx_tok) = self.wizard_override_creds();
+                (src, dst, nc_pw, gd_tok, dbx_tok)
             }
             SelectiveTarget::ExistingPair(idx) => {
                 if let Some(pair) = self.cfg.pairs.get(idx) {
-                    (pair.source.clone(), pair.target.clone(), None, None)
+                    (pair.source.clone(), pair.target.clone(), None, None, None)
                 } else {
                     let src = Endpoint::Local {
                         path: expand_tilde(&PathBuf::from(self.local_dir.trim())),
                     };
-                    (src, self.build_wizard_target(), None, None)
+                    (src, self.build_wizard_target(), None, None, None)
                 }
             }
         }
     }
 
     fn request_selective_children(&self, rel_dir: &str) {
-        let (source_endpoint, target_endpoint, nc_password, gdrive_token) =
+        let (source_endpoint, target_endpoint, nc_password, gdrive_token, dropbox_token) =
             self.selective_endpoints_and_creds();
         let _ = self
             .runner
@@ -372,6 +412,7 @@ impl SyncBearGui {
                 rel_dir: rel_dir.to_string(),
                 nc_password,
                 gdrive_token,
+                dropbox_token,
             });
     }
 
@@ -384,8 +425,22 @@ impl SyncBearGui {
                 self.status_msg = format!("Keyring warning: {err}");
             }
         }
+        if self.target_kind == 1 && !self.dropbox_token.is_empty() {
+            if let Err(err) = credentials::set_dropbox_token(None, &self.dropbox_token) {
+                self.status_msg = format!("Keyring warning: {err}");
+            }
+        }
         if self.target_kind == 2 && !self.gdrive_token.is_empty() {
             if let Err(err) = credentials::set_gdrive_token(None, &self.gdrive_token) {
+                self.status_msg = format!("Keyring warning: {err}");
+            }
+        }
+        if self.target_kind == 5 && !self.webdav_password.is_empty() {
+            if let Err(err) = credentials::set_webdav_password(
+                &self.webdav_url,
+                &self.webdav_user,
+                &self.webdav_password,
+            ) {
                 self.status_msg = format!("Keyring warning: {err}");
             }
         }
@@ -430,6 +485,8 @@ impl SyncBearGui {
             self.editing_pair_idx = None;
             self.wizard_excluded_paths.clear();
             self.nc_password.clear();
+            self.webdav_password.clear();
+            self.dropbox_token.clear();
             self.gdrive_token.clear();
             self.save_config();
             if let Some(cmd) = cleanup_cmd {
@@ -456,6 +513,8 @@ impl SyncBearGui {
             });
             self.wizard_excluded_paths.clear();
             self.nc_password.clear();
+            self.webdav_password.clear();
+            self.dropbox_token.clear();
             self.gdrive_token.clear();
             self.save_config();
         }
@@ -1222,10 +1281,12 @@ impl SyncBearGui {
                                 2 => "Google Drive",
                                 3 => "NAS / SMB",
                                 4 => "Local",
+                                5 => "WebDAV (Generic)",
                                 _ => "Nextcloud",
                             })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut self.target_kind, 0, "Nextcloud");
+                                ui.selectable_value(&mut self.target_kind, 5, "WebDAV (Generic)");
                                 ui.selectable_value(&mut self.target_kind, 1, "Dropbox");
                                 ui.selectable_value(&mut self.target_kind, 2, "Google Drive");
                                 ui.selectable_value(&mut self.target_kind, 3, "NAS / SMB");
@@ -1270,6 +1331,36 @@ impl SyncBearGui {
                                     base_url: self.nc_url.clone(),
                                 });
                             }
+                            ui.end_row();
+                        } else if self.target_kind == 1 {
+                            ui.label("Access token (opt):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.dropbox_token)
+                                    .password(true)
+                                    .desired_width(300.0),
+                            );
+                            ui.end_row();
+                        } else if self.target_kind == 5 {
+                            ui.label("WebDAV URL:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.webdav_url)
+                                    .desired_width(300.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Username (opt):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.webdav_user)
+                                    .desired_width(300.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Password (opt):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.webdav_password)
+                                    .password(true)
+                                    .desired_width(300.0),
+                            );
                             ui.end_row();
                         } else if self.target_kind == 2 {
                             ui.label("Folder ID (optional):");
@@ -1345,7 +1436,7 @@ impl SyncBearGui {
                                         ctx.clone(),
                                     );
                                 }
-                            } else if self.target_kind == 0 || self.target_kind == 2 {
+                            } else if matches!(self.target_kind, 0 | 1 | 2 | 5) {
                                 if ui.button("Browse Remote…").clicked() {
                                     self.show_remote_browser = true;
                                     self.request_remote_dir_list("");
@@ -1421,21 +1512,13 @@ impl SyncBearGui {
                         .clicked()
                     {
                         let endpoint = self.build_wizard_target();
-                        let nc_password = if self.target_kind == 0 && !self.nc_password.is_empty() {
-                            Some(self.nc_password.clone())
-                        } else {
-                            None
-                        };
-                        let gdrive_token =
-                            if self.target_kind == 2 && !self.gdrive_token.is_empty() {
-                                Some(self.gdrive_token.clone())
-                            } else {
-                                None
-                            };
+                        let (nc_password, gdrive_token, dropbox_token) =
+                            self.wizard_override_creds();
                         let _ = self.runner.cmd_tx.send(RunnerCommand::TestEndpoint {
                             endpoint,
                             nc_password,
                             gdrive_token,
+                            dropbox_token,
                         });
                     }
 
@@ -1566,7 +1649,7 @@ impl SyncBearGui {
             return;
         }
         let mut open = self.show_selective_sync;
-        let (source_ep, target_ep, _, _) = self.selective_endpoints_and_creds();
+        let (source_ep, target_ep, _, _, _) = self.selective_endpoints_and_creds();
         let is_existing_pair = matches!(self.selective_target, SelectiveTarget::ExistingPair(_))
             || self.editing_pair_idx.is_some();
         let prev_excluded: Vec<String> = match self.selective_target {
@@ -2233,6 +2316,9 @@ fn endpoint_label(ep: &Endpoint) -> String {
             remote_path,
             ..
         } => format!("Nextcloud({base_url}{remote_path})"),
+        Endpoint::WebDav {
+            url, remote_path, ..
+        } => format!("WebDAV({url}{remote_path})"),
         Endpoint::GoogleDrive { remote_path, .. } => format!("GDrive({remote_path})"),
         Endpoint::Dropbox { root_path, .. } => format!("Dropbox({root_path})"),
     }

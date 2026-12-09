@@ -251,6 +251,65 @@ impl NextcloudDriver {
     }
 }
 
+pub struct WebDavDriver {
+    url: String,
+    remote_path: String,
+    username: String,
+}
+
+impl WebDavDriver {
+    pub fn new(url: String, remote_path: String, username: String) -> Self {
+        Self {
+            url,
+            remote_path,
+            username,
+        }
+    }
+
+    fn client(&self) -> Result<NextcloudClient, String> {
+        NextcloudClient::webdav_from_endpoint(&self.url, &self.remote_path, &self.username)
+    }
+}
+
+async fn dav_list_files(client: NextcloudClient, ignores: &[String]) -> Result<Vec<FileEntry>, String> {
+    let entries = client.list_remote(ignores).await?;
+    Ok(entries
+        .into_iter()
+        .map(|e| FileEntry {
+            rel_path: e.rel_path,
+            size: e.size,
+            mtime_ms: e.mtime_ms,
+            etag: e.etag,
+            remote_id: None,
+        })
+        .collect())
+}
+
+async fn dav_upload_from_local(
+    client: NextcloudClient,
+    rel_path: &str,
+    local_src: &Path,
+    pool: &BufferPool,
+) -> Result<FileEntry, String> {
+    let etag = client.upload_file(rel_path, local_src, pool).await?;
+    let meta = tokio::fs::metadata(local_src)
+        .await
+        .map_err(|e| format!("stat {}: {e}", local_src.display()))?;
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64 * 1000)
+        .unwrap_or(0);
+    Ok(FileEntry {
+        rel_path: rel_path.to_string(),
+        size: meta.len() as i64,
+        mtime_ms,
+        etag,
+        remote_id: None,
+    })
+}
+
 #[async_trait]
 impl StorageDriver for NextcloudDriver {
     fn kind_name(&self) -> &'static str {
@@ -275,18 +334,7 @@ impl StorageDriver for NextcloudDriver {
     }
 
     async fn list_files(&self, ignores: &[String]) -> Result<Vec<FileEntry>, String> {
-        let client = self.client()?;
-        let entries = client.list_remote(ignores).await?;
-        Ok(entries
-            .into_iter()
-            .map(|e| FileEntry {
-                rel_path: e.rel_path,
-                size: e.size,
-                mtime_ms: e.mtime_ms,
-                etag: e.etag,
-                remote_id: None,
-            })
-            .collect())
+        dav_list_files(self.client()?, ignores).await
     }
 
     async fn download_to_local(
@@ -295,8 +343,7 @@ impl StorageDriver for NextcloudDriver {
         local_dst: &Path,
         pool: &BufferPool,
     ) -> Result<u64, String> {
-        let client = self.client()?;
-        client
+        self.client()?
             .download_file(&entry.rel_path, local_dst, Some(entry.mtime_ms), pool)
             .await
     }
@@ -308,24 +355,65 @@ impl StorageDriver for NextcloudDriver {
         _existing: Option<&FileEntry>,
         pool: &BufferPool,
     ) -> Result<FileEntry, String> {
-        let client = self.client()?;
-        let etag = client.upload_file(rel_path, local_src, pool).await?;
-        let meta = tokio::fs::metadata(local_src)
+        dav_upload_from_local(self.client()?, rel_path, local_src, pool).await
+    }
+
+    async fn delete_file(
+        &self,
+        rel_path: &str,
+        _existing: Option<&FileEntry>,
+        _move_to_trash: bool,
+    ) -> Result<(), String> {
+        self.client()?.delete_remote(rel_path).await
+    }
+}
+
+#[async_trait]
+impl StorageDriver for WebDavDriver {
+    fn kind_name(&self) -> &'static str {
+        "webdav"
+    }
+
+    async fn check_ready(&self) -> Result<(), String> {
+        let _ = self.client()?;
+        Ok(())
+    }
+
+    async fn test_connection(&self) -> Result<String, String> {
+        self.client()?.test_connection().await
+    }
+
+    async fn list_dir_children(&self, rel_dir: &str) -> Result<Vec<DirChild>, String> {
+        self.client()?.list_dir_children(rel_dir).await
+    }
+
+    async fn list_subdirs(&self, rel_dir: &str) -> Result<Vec<String>, String> {
+        self.client()?.list_subdirs(rel_dir).await
+    }
+
+    async fn list_files(&self, ignores: &[String]) -> Result<Vec<FileEntry>, String> {
+        dav_list_files(self.client()?, ignores).await
+    }
+
+    async fn download_to_local(
+        &self,
+        entry: &FileEntry,
+        local_dst: &Path,
+        pool: &BufferPool,
+    ) -> Result<u64, String> {
+        self.client()?
+            .download_file(&entry.rel_path, local_dst, Some(entry.mtime_ms), pool)
             .await
-            .map_err(|e| format!("stat {}: {e}", local_src.display()))?;
-        let mtime_ms = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64 * 1000)
-            .unwrap_or(0);
-        Ok(FileEntry {
-            rel_path: rel_path.to_string(),
-            size: meta.len() as i64,
-            mtime_ms,
-            etag,
-            remote_id: None,
-        })
+    }
+
+    async fn upload_from_local(
+        &self,
+        rel_path: &str,
+        local_src: &Path,
+        _existing: Option<&FileEntry>,
+        pool: &BufferPool,
+    ) -> Result<FileEntry, String> {
+        dav_upload_from_local(self.client()?, rel_path, local_src, pool).await
     }
 
     async fn delete_file(
@@ -350,6 +438,15 @@ pub fn build_driver(endpoint: &Endpoint) -> Result<Box<dyn StorageDriver>, Strin
             username,
         } => Ok(Box::new(NextcloudDriver::new(
             base_url.clone(),
+            remote_path.clone(),
+            username.clone(),
+        ))),
+        Endpoint::WebDav {
+            url,
+            remote_path,
+            username,
+        } => Ok(Box::new(WebDavDriver::new(
+            url.clone(),
             remote_path.clone(),
             username.clone(),
         ))),

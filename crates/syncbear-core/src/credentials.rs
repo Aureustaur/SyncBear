@@ -19,6 +19,11 @@ fn dropbox_account_key(account_label: Option<&str>) -> String {
     format!("dropbox:{label}")
 }
 
+fn webdav_account_key(url: &str, username: &str) -> String {
+    let normalized = url.trim().trim_end_matches('/');
+    format!("webdav:{username}@{normalized}")
+}
+
 pub fn set_nextcloud_password(
     base_url: &str,
     username: &str,
@@ -148,4 +153,38 @@ pub fn get_dropbox_token(account_label: Option<&str>) -> Option<String> {
         .ok()
         .and_then(|e| e.get_password().ok())
         .filter(|s| !s.is_empty())
+}
+
+pub fn set_dropbox_token(account_label: Option<&str>, token: &str) -> Result<(), String> {
+    let key = dropbox_account_key(account_label);
+    let entry = Entry::new(SERVICE_NAME, &key).map_err(|e| format!("keyring init error: {e}"))?;
+    entry
+        .set_password(token)
+        .map_err(|e| format!("keyring store failed for {key}: {e}"))
+}
+
+pub fn set_webdav_password(url: &str, username: &str, password: &str) -> Result<(), String> {
+    let key = webdav_account_key(url, username);
+    let entry = Entry::new(SERVICE_NAME, &key).map_err(|e| format!("keyring init error: {e}"))?;
+    entry
+        .set_password(password)
+        .map_err(|e| format!("keyring store failed for {key}: {e}"))
+}
+
+pub fn get_webdav_password(url: &str, username: &str) -> Result<String, String> {
+    if let Ok(env_pw) = std::env::var("SYNCBEAR_WEBDAV_PASSWORD") {
+        if !env_pw.is_empty() {
+            return Ok(env_pw);
+        }
+    }
+    if username.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let key = webdav_account_key(url, username);
+    let entry = Entry::new(SERVICE_NAME, &key).map_err(|e| format!("keyring init error: {e}"))?;
+    entry.get_password().map_err(|e| {
+        format!(
+            "No WebDAV password found in Secret Service ({key}) or SYNCBEAR_WEBDAV_PASSWORD env var: {e}"
+        )
+    })
 }

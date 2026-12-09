@@ -1,4 +1,6 @@
-use crate::credentials::{get_nextcloud_password, set_nextcloud_password};
+use crate::credentials::{
+    get_nextcloud_password, get_webdav_password, set_nextcloud_password,
+};
 use crate::providers::DirChild;
 use crate::timeparse::parse_rfc2822_to_epoch_ms;
 use crate::{matches_ignore, temp_path_for, BufferPool};
@@ -51,11 +53,36 @@ struct ChunkItem {
 #[derive(Clone)]
 pub struct NextcloudClient {
     http: Client,
-    base_url: String,
+    dav_root_url: String,
     username: String,
     password: String,
     remote_root: String,
+    provider_label: &'static str,
     created_dirs: Arc<Mutex<HashSet<String>>>,
+}
+
+fn validate_http_url(raw: &str, label: &str) -> Result<Url, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(format!("{label} URL cannot be empty"));
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("invalid {label} URL '{trimmed}': {e}"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(format!("unsupported {label} URL scheme: {}", parsed.scheme()));
+    }
+    Ok(parsed)
+}
+
+fn url_origin(parsed: &Url) -> String {
+    format!(
+        "{}://{}{}",
+        parsed.scheme(),
+        parsed.host_str().unwrap_or(""),
+        parsed
+            .port()
+            .map(|p| format!(":{p}"))
+            .unwrap_or_default()
+    )
 }
 
 impl NextcloudClient {
@@ -74,54 +101,107 @@ impl NextcloudClient {
         username: &str,
         password: String,
     ) -> Result<Self, String> {
-        let trimmed_base = base_url.trim().trim_end_matches('/').to_string();
-        if trimmed_base.is_empty() {
-            return Err("Nextcloud base_url cannot be empty".into());
+        let parsed = validate_http_url(base_url, "Nextcloud")?;
+        let user = username.trim().to_string();
+        let mut encoded_segments = Vec::new();
+        for seg in parsed.path().split('/').filter(|s| !s.is_empty()) {
+            encoded_segments.push(encode_segment(seg));
         }
-        let parsed = Url::parse(&trimmed_base)
-            .map_err(|e| format!("invalid Nextcloud base_url '{trimmed_base}': {e}"))?;
-        if parsed.scheme() != "http" && parsed.scheme() != "https" {
-            return Err(format!("unsupported Nextcloud URL scheme: {}", parsed.scheme()));
-        }
+        encoded_segments.push("remote.php".into());
+        encoded_segments.push("dav".into());
+        encoded_segments.push("files".into());
+        encoded_segments.push(encode_segment(&user));
+        let dav_root_url = format!("{}/{}", url_origin(&parsed), encoded_segments.join("/"));
 
         let http = crate::build_http_client()?;
-
         let clean_root = normalize_rel_path(remote_path);
         Ok(Self {
             http,
-            base_url: trimmed_base,
-            username: username.trim().to_string(),
+            dav_root_url,
+            username: user,
             password,
             remote_root: clean_root,
+            provider_label: "Nextcloud",
             created_dirs: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
+    pub fn webdav_from_endpoint(
+        url: &str,
+        remote_path: &str,
+        username: &str,
+    ) -> Result<Self, String> {
+        let password = get_webdav_password(url, username)?;
+        Self::webdav_with_password(url, remote_path, username, password)
+    }
+
+    pub fn webdav_with_password(
+        url: &str,
+        remote_path: &str,
+        username: &str,
+        password: String,
+    ) -> Result<Self, String> {
+        let parsed = validate_http_url(url, "WebDAV")?;
+        let mut encoded_segments = Vec::new();
+        for seg in parsed.path().split('/').filter(|s| !s.is_empty()) {
+            encoded_segments.push(encode_segment(seg));
+        }
+        let dav_root_url = if encoded_segments.is_empty() {
+            url_origin(&parsed)
+        } else {
+            format!("{}/{}", url_origin(&parsed), encoded_segments.join("/"))
+        };
+
+        let http = crate::build_http_client()?;
+        let clean_root = normalize_rel_path(remote_path);
+        Ok(Self {
+            http,
+            dav_root_url,
+            username: username.trim().to_string(),
+            password,
+            remote_root: clean_root,
+            provider_label: "WebDAV",
+            created_dirs: Arc::new(Mutex::new(HashSet::new())),
+        })
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.username.is_empty() {
+            req
+        } else {
+            req.basic_auth(&self.username, Some(&self.password))
+        }
+    }
+
     /// Raw DAV prefix path (decoded), e.g. `/remote.php/dav/files/aureus/SyncBear`.
     pub fn dav_root_path(&self) -> String {
-        let user_clean = self.username.trim_matches('/');
+        let parsed = Url::parse(&self.dav_root_url).expect("validated in constructor");
+        let base_dec = percent_decode_str(parsed.path()).decode_utf8_lossy();
+        let base_trimmed = base_dec.trim_end_matches('/');
         if self.remote_root.is_empty() {
-            format!("/remote.php/dav/files/{user_clean}")
+            if base_trimmed.is_empty() {
+                "/".to_string()
+            } else {
+                base_trimmed.to_string()
+            }
+        } else if base_trimmed.is_empty() {
+            format!("/{}", self.remote_root)
         } else {
-            format!("/remote.php/dav/files/{user_clean}/{}", self.remote_root)
+            format!("{base_trimmed}/{}", self.remote_root)
         }
     }
 
     /// Full encoded URL for a relative path (or root when `rel_path` is empty).
     pub fn build_url(&self, rel_path: &str, is_dir: bool) -> String {
-        let base_parsed = Url::parse(&self.base_url).expect("validated in constructor");
-        let base_prefix = base_parsed.path().trim_end_matches('/');
+        let parsed = Url::parse(&self.dav_root_url).expect("validated in constructor");
+        let base_prefix = parsed.path().trim_end_matches('/');
         let mut encoded_segments = Vec::new();
         if !base_prefix.is_empty() {
             for seg in base_prefix.split('/').filter(|s| !s.is_empty()) {
-                encoded_segments.push(encode_segment(seg));
+                let decoded = percent_decode_str(seg).decode_utf8_lossy();
+                encoded_segments.push(encode_segment(&decoded));
             }
         }
-        encoded_segments.push("remote.php".into());
-        encoded_segments.push("dav".into());
-        encoded_segments.push("files".into());
-        encoded_segments.push(encode_segment(&self.username));
-
         for seg in self.remote_root.split('/').filter(|s| !s.is_empty()) {
             encoded_segments.push(encode_segment(seg));
         }
@@ -129,53 +209,48 @@ impl NextcloudClient {
             encoded_segments.push(encode_segment(seg));
         }
 
-        let origin = format!(
-            "{}://{}{}",
-            base_parsed.scheme(),
-            base_parsed.host_str().unwrap_or(""),
-            base_parsed
-                .port()
-                .map(|p| format!(":{p}"))
-                .unwrap_or_default()
-        );
+        let origin = url_origin(&parsed);
         let suffix = if is_dir { "/" } else { "" };
-        format!("{origin}/{}{suffix}", encoded_segments.join("/"))
+        if encoded_segments.is_empty() {
+            format!("{origin}/")
+        } else {
+            format!("{origin}/{}{suffix}", encoded_segments.join("/"))
+        }
     }
 
     pub async fn test_connection(&self) -> Result<String, String> {
         let method = Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
         let url = self.build_url("", true);
         let resp = self
-            .http
-            .request(method, &url)
-            .basic_auth(&self.username, Some(&self.password))
-            .header("Depth", "0")
-            .header(CONTENT_TYPE, "application/xml; charset=utf-8")
-            .body(PROPFIND_BODY)
+            .apply_auth(
+                self.http
+                    .request(method, &url)
+                    .header("Depth", "0")
+                    .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+                    .body(PROPFIND_BODY),
+            )
             .send()
             .await
-            .map_err(|e| format!("Nextcloud request failed: {e}"))?;
+            .map_err(|e| format!("{} request failed: {e}", self.provider_label))?;
 
         let status = resp.status();
         if status == StatusCode::MULTI_STATUS || status.is_success() {
-            Ok(format!("Connected to Nextcloud WebDAV ({url})"))
+            Ok(format!("Connected to {} ({url})", self.provider_label))
         } else if status == StatusCode::NOT_FOUND {
             Err(format!(
-                "Nextcloud remote folder not found ({url}); create it or adjust remote_path"
+                "{} remote folder not found ({url}); create it or adjust remote_path",
+                self.provider_label
             ))
         } else {
-            Err(format!("Nextcloud returned HTTP {status} for {url}"))
+            Err(format!(
+                "{} returned HTTP {status} for {url}",
+                self.provider_label
+            ))
         }
     }
 
     pub async fn list_dir_children(&self, rel_dir: &str) -> Result<Vec<DirChild>, String> {
-        let base_parsed = Url::parse(&self.base_url).map_err(|e| e.to_string())?;
-        let base_path_prefix = base_parsed.path().trim_end_matches('/');
-        let dav_prefix = if base_path_prefix.is_empty() {
-            self.dav_root_path()
-        } else {
-            format!("{base_path_prefix}{}", self.dav_root_path())
-        };
+        let dav_prefix = self.dav_root_path();
         let clean_dir = normalize_rel_path(rel_dir);
         let entries = self.propfind_dir(&clean_dir, &dav_prefix).await?;
         let mut children: Vec<DirChild> = entries
@@ -212,13 +287,7 @@ impl NextcloudClient {
         let mut queue = VecDeque::new();
         queue.push_back(String::new());
 
-        let base_parsed = Url::parse(&self.base_url).map_err(|e| e.to_string())?;
-        let base_path_prefix = base_parsed.path().trim_end_matches('/');
-        let dav_prefix = if base_path_prefix.is_empty() {
-            self.dav_root_path()
-        } else {
-            format!("{base_path_prefix}{}", self.dav_root_path())
-        };
+        let dav_prefix = self.dav_root_path();
 
         while let Some(dir_rel) = queue.pop_front() {
             let entries = self.propfind_dir(&dir_rel, &dav_prefix).await?;
@@ -247,12 +316,13 @@ impl NextcloudClient {
         let method = Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
         let url = self.build_url(dir_rel, true);
         let resp = self
-            .http
-            .request(method, &url)
-            .basic_auth(&self.username, Some(&self.password))
-            .header("Depth", "1")
-            .header(CONTENT_TYPE, "application/xml; charset=utf-8")
-            .body(PROPFIND_BODY)
+            .apply_auth(
+                self.http
+                    .request(method, &url)
+                    .header("Depth", "1")
+                    .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+                    .body(PROPFIND_BODY),
+            )
             .send()
             .await
             .map_err(|e| format!("PROPFIND {url} failed: {e}"))?;
@@ -312,39 +382,25 @@ impl NextcloudClient {
     }
 
     fn build_base_dav_dir_url(&self, root_subpath: &str) -> String {
-        let base_parsed = Url::parse(&self.base_url).expect("validated in constructor");
-        let base_prefix = base_parsed.path().trim_end_matches('/');
+        let parsed = Url::parse(&self.dav_root_url).expect("validated in constructor");
+        let base_prefix = parsed.path().trim_end_matches('/');
         let mut encoded_segments = Vec::new();
         if !base_prefix.is_empty() {
             for seg in base_prefix.split('/').filter(|s| !s.is_empty()) {
-                encoded_segments.push(encode_segment(seg));
+                let decoded = percent_decode_str(seg).decode_utf8_lossy();
+                encoded_segments.push(encode_segment(&decoded));
             }
         }
-        encoded_segments.push("remote.php".into());
-        encoded_segments.push("dav".into());
-        encoded_segments.push("files".into());
-        encoded_segments.push(encode_segment(&self.username));
         for seg in root_subpath.split('/').filter(|s| !s.is_empty()) {
             encoded_segments.push(encode_segment(seg));
         }
-        let origin = format!(
-            "{}://{}{}",
-            base_parsed.scheme(),
-            base_parsed.host_str().unwrap_or(""),
-            base_parsed
-                .port()
-                .map(|p| format!(":{p}"))
-                .unwrap_or_default()
-        );
-        format!("{origin}/{}/", encoded_segments.join("/"))
+        format!("{}/{}/", url_origin(&parsed), encoded_segments.join("/"))
     }
 
     async fn mkcol_url(&self, url: &str) -> Result<(), String> {
         let method = Method::from_bytes(b"MKCOL").map_err(|e| e.to_string())?;
         let resp = self
-            .http
-            .request(method, url)
-            .basic_auth(&self.username, Some(&self.password))
+            .apply_auth(self.http.request(method, url))
             .send()
             .await
             .map_err(|e| format!("MKCOL {url} failed: {e}"))?;
@@ -381,9 +437,7 @@ impl NextcloudClient {
 
         let url = self.build_url(rel_path, false);
         let resp = self
-            .http
-            .get(&url)
-            .basic_auth(&self.username, Some(&self.password))
+            .apply_auth(self.http.get(&url))
             .send()
             .await
             .map_err(|e| format!("GET {url} failed: {e}"))?;
@@ -515,11 +569,12 @@ impl NextcloudClient {
 
         let url = self.build_url(rel_path, false);
         let resp = self
-            .http
-            .put(&url)
-            .basic_auth(&self.username, Some(&self.password))
-            .header(CONTENT_LENGTH, content_len)
-            .body(reqwest::Body::wrap_stream(body_stream))
+            .apply_auth(
+                self.http
+                    .put(&url)
+                    .header(CONTENT_LENGTH, content_len)
+                    .body(reqwest::Body::wrap_stream(body_stream)),
+            )
             .send()
             .await
             .map_err(|e| format!("PUT {url} failed: {e}"))?;
@@ -540,9 +595,7 @@ impl NextcloudClient {
     pub async fn delete_remote(&self, rel_path: &str) -> Result<(), String> {
         let url = self.build_url(rel_path, false);
         let resp = self
-            .http
-            .delete(&url)
-            .basic_auth(&self.username, Some(&self.password))
+            .apply_auth(self.http.delete(&url))
             .send()
             .await
             .map_err(|e| format!("DELETE {url} failed: {e}"))?;
@@ -920,5 +973,50 @@ mod tests {
         let res: NextcloudLoginResult = serde_json::from_str(res_json).unwrap();
         assert_eq!(res.login_name, "aureus");
         assert_eq!(res.app_password, "generated-app-password");
+    }
+
+    #[test]
+    fn test_webdav_client_url_and_href_mapping() {
+        let client = NextcloudClient::webdav_with_password(
+            "https://dav.example.com/shares/",
+            "/TeamDocs/",
+            "",
+            String::new(),
+        )
+        .unwrap();
+        assert_eq!(client.dav_root_path(), "/shares/TeamDocs");
+        assert_eq!(
+            client.build_url("2026/Budget Final.xlsx", false),
+            "https://dav.example.com/shares/TeamDocs/2026/Budget%20Final.xlsx"
+        );
+        assert_eq!(
+            client.build_url("", true),
+            "https://dav.example.com/shares/TeamDocs/"
+        );
+
+        let xml = r#"<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:">
+          <d:response>
+            <d:href>/shares/TeamDocs/</d:href>
+            <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/shares/TeamDocs/Budget%20Final.xlsx</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:getcontentlength>1024</d:getcontentlength>
+                <d:getlastmodified>Tue, 14 Nov 2023 22:13:20 GMT</d:getlastmodified>
+                <d:getetag>"wd-etag"</d:getetag>
+                <d:resourcetype/>
+              </d:prop>
+            </d:propstat>
+          </d:response>
+        </d:multistatus>"#;
+
+        let entries = parse_propfind_xml(xml, &client.dav_root_path()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].rel_path, "Budget Final.xlsx");
+        assert_eq!(entries[1].size, 1024);
+        assert_eq!(entries[1].etag.as_deref(), Some("wd-etag"));
     }
 }

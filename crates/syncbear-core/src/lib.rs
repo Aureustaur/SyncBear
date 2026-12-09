@@ -327,6 +327,11 @@ pub enum Endpoint {
         remote_path: String,
         username: String,
     },
+    WebDav {
+        url: String,
+        remote_path: String,
+        username: String,
+    },
     Dropbox {
         root_path: String,
         account_label: Option<String>,
@@ -358,6 +363,7 @@ impl Endpoint {
                 }
             }
             Endpoint::Nextcloud { .. }
+            | Endpoint::WebDav { .. }
             | Endpoint::Dropbox { .. }
             | Endpoint::GoogleDrive { .. } => true,
         }
