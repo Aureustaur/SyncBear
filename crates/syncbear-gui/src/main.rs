@@ -1,5 +1,6 @@
 mod assets;
 mod dialogs;
+mod notify;
 mod runner;
 mod selective;
 mod theme;
@@ -20,8 +21,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use syncbear_core::{
     credentials, expand_tilde, install_autostart_service, is_autostart_installed,
-    is_path_excluded, open_state_db, remove_autostart_service, AppConfig, DeletePolicy, Endpoint,
-    SyncDirection, SyncPair, ThemeMode,
+    is_path_excluded, open_state_db, remove_autostart_service, AppConfig, ConflictResolution,
+    DeletePolicy, Endpoint, SyncDirection, SyncPair, ThemeMode,
 };
 use theme::{apply_theme, probe_system_theme, AppliedTheme, SystemThemeSnapshot};
 use tray::{spawn_tray, SyncBearTray, TrayEvent};
@@ -29,6 +30,7 @@ use tray::{spawn_tray, SyncBearTray, TrayEvent};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Pairs,
+    Conflicts,
     Settings,
     Activity,
 }
@@ -486,8 +488,14 @@ impl SyncBearGui {
 
             ui.add_space(12.0);
 
+            let conflicts_label = if snapshot.conflicts.is_empty() {
+                "Conflicts".to_string()
+            } else {
+                format!("Conflicts ({})", snapshot.conflicts.len())
+            };
             for (tab, label) in [
                 (ActiveTab::Pairs, "Pairs"),
+                (ActiveTab::Conflicts, conflicts_label.as_str()),
                 (ActiveTab::Settings, "Settings"),
                 (ActiveTab::Activity, "Activity"),
             ] {
@@ -496,6 +504,9 @@ impl SyncBearGui {
                     .clicked()
                 {
                     self.active_tab = tab;
+                    if tab == ActiveTab::Conflicts {
+                        let _ = self.runner.cmd_tx.send(RunnerCommand::ScanConflicts);
+                    }
                 }
             }
 
@@ -891,6 +902,15 @@ impl SyncBearGui {
             {
                 self.save_config();
             }
+            if ui
+                .checkbox(
+                    &mut self.cfg.notifications_enabled,
+                    "Show desktop notifications (conflicts, pauses, errors)",
+                )
+                .changed()
+            {
+                self.save_config();
+            }
 
             let mut autostart = self.cfg.autostart_enabled;
             if ui
@@ -978,6 +998,113 @@ impl SyncBearGui {
                 }
             });
         });
+    }
+
+    fn draw_conflicts_tab(&mut self, ui: &mut egui::Ui, snapshot: &RunnerSnapshot) {
+        ui.horizontal(|ui| {
+            ui.heading("Conflict Resolver");
+            ui.label(
+                egui::RichText::new(format!("({})", snapshot.conflicts.len()))
+                    .color(self.applied_theme.muted_text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Refresh").clicked() {
+                    let _ = self.runner.cmd_tx.send(RunnerCommand::ScanConflicts);
+                }
+            });
+        });
+        ui.label(
+            egui::RichText::new(
+                "Resolve .syncbear-conflict-* copies created when both local and server files changed between syncs.",
+            )
+            .small()
+            .color(self.applied_theme.muted_text),
+        );
+        ui.add_space(6.0);
+
+        if snapshot.conflicts.is_empty() {
+            let card = egui::Frame::new()
+                .fill(self.applied_theme.card_bg)
+                .stroke(self.applied_theme.card_stroke)
+                .corner_radius(8)
+                .inner_margin(egui::Margin::same(18));
+            card.show(ui, |ui| {
+                ui.strong("No unresolved conflicts found");
+                ui.label(
+                    egui::RichText::new("All configured local/NAS sync pairs are conflict-free.")
+                        .color(self.applied_theme.muted_text),
+                );
+            });
+            return;
+        }
+
+        let mut action: Option<(syncbear_core::ConflictRecord, ConflictResolution)> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for rec in &snapshot.conflicts {
+                let card = egui::Frame::new()
+                    .fill(self.applied_theme.card_bg)
+                    .stroke(egui::Stroke::new(1.0, self.applied_theme.warning))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::same(12));
+
+                card.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(&rec.original_rel_path);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{} • {}", rec.pair_name, rec.stamp))
+                                    .small()
+                                    .color(self.applied_theme.warning),
+                            );
+                        });
+                    });
+                    let orig_info = match rec.original_size {
+                        Some(sz) => format!("Original: {} ({})", rec.original_rel_path, format_bytes(sz as i64)),
+                        None => format!("Original: {} (missing)", rec.original_rel_path),
+                    };
+                    ui.label(
+                        egui::RichText::new(orig_info)
+                            .monospace()
+                            .small(),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Conflict copy: {} ({})",
+                            rec.conflict_rel_path,
+                            format_bytes(rec.conflict_size as i64)
+                        ))
+                        .monospace()
+                        .small()
+                        .color(self.applied_theme.muted_text),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Keep Original").clicked() {
+                            action = Some((rec.clone(), ConflictResolution::KeepOriginal));
+                        }
+                        if ui.button("Keep Conflict Copy").clicked() {
+                            action = Some((rec.clone(), ConflictResolution::KeepConflictCopy));
+                        }
+                        if ui.button("Keep Both").clicked() {
+                            action = Some((rec.clone(), ConflictResolution::KeepBoth));
+                        }
+                        if ui.button("Open Folder").clicked() {
+                            if let Some(parent) = rec.conflict_abs_path.parent() {
+                                open_folder_in_file_manager(parent);
+                            }
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+            }
+        });
+
+        if let Some((record, resolution)) = action {
+            let _ = self.runner.cmd_tx.send(RunnerCommand::ResolveConflict {
+                record,
+                resolution,
+            });
+        }
     }
 
     fn draw_wizard_window(&mut self, ctx: &egui::Context, snapshot: &RunnerSnapshot) {
@@ -1850,6 +1977,7 @@ impl eframe::App for SyncBearGui {
             )
             .show(ui, |ui| match self.active_tab {
                 ActiveTab::Pairs => self.draw_pairs_tab(ui, &snapshot),
+                ActiveTab::Conflicts => self.draw_conflicts_tab(ui, &snapshot),
                 ActiveTab::Settings => self.draw_settings_tab(ui, &ctx),
                 ActiveTab::Activity => self.draw_activity_tab(ui, &snapshot),
             });

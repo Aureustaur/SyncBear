@@ -1,9 +1,15 @@
+pub mod conflicts;
 pub mod credentials;
 pub mod engine;
 pub mod providers;
 pub mod timeparse;
 pub mod trash;
 pub mod watcher;
+
+pub use conflicts::{
+    parse_conflict_filename, resolve_conflict, scan_pair_conflicts, ConflictRecord,
+    ConflictResolution,
+};
 
 pub use engine::{
     cleanup_deselected_local_only, preview_sync_pair, preview_sync_pair_async,
@@ -426,6 +432,8 @@ pub struct AppConfig {
     pub autostart_enabled: bool,
     #[serde(default)]
     pub theme_mode: ThemeMode,
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
     #[serde(default)]
     pub delete_guard: DeleteGuardConfig,
     pub ram_budget: RamBudget,
@@ -442,6 +450,7 @@ impl Default for AppConfig {
             minimize_to_tray: true,
             autostart_enabled: false,
             theme_mode: ThemeMode::System,
+            notifications_enabled: true,
             delete_guard: DeleteGuardConfig::default(),
             ram_budget: RamBudget::default(),
             pairs: Vec::new(),

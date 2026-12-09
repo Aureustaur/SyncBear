@@ -1,3 +1,4 @@
+use crate::notify::notify_async;
 use crate::selective::{merge_local_and_remote_children, MergedDirChild};
 use eframe::egui;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -9,8 +10,9 @@ use syncbear_core::providers::StorageDriver;
 use syncbear_core::timeparse::format_utc_compact;
 use syncbear_core::{
     cleanup_deselected_local_only, list_endpoint_dir_children, list_endpoint_subdirs,
-    run_sync_pair_async_with_options, start_pair_watcher, test_endpoint_connection, AppConfig,
-    BufferPool, DeletePolicy, DirChild, Endpoint, SyncPair, SyncProgress, SyncReport,
+    resolve_conflict, run_sync_pair_async_with_options, scan_pair_conflicts, start_pair_watcher,
+    test_endpoint_connection, AppConfig, BufferPool, ConflictRecord, ConflictResolution,
+    DeletePolicy, DirChild, Endpoint, SyncPair, SyncProgress, SyncReport,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -77,6 +79,7 @@ pub struct RunnerSnapshot {
     pub auth_seq: u64,
     pub auth_result: Option<Result<String, String>>,
     pub nc_login_info: Option<(String, String)>,
+    pub conflicts: Vec<ConflictRecord>,
 }
 
 #[derive(Debug)]
@@ -109,6 +112,11 @@ pub enum RunnerCommand {
         pair_id: String,
         old_excluded: Vec<String>,
         new_excluded: Vec<String>,
+    },
+    ScanConflicts,
+    ResolveConflict {
+        record: ConflictRecord,
+        resolution: ConflictResolution,
     },
     NextcloudLoginV2 {
         base_url: String,
@@ -154,6 +162,7 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                     let cfg_snap = cfg_clone.read().expect("cfg lock").clone();
                     start_pair_watcher(&cfg_snap.pairs, Duration::from_secs(2), watch_tx.clone()).ok()
                 };
+                refresh_conflicts(&cfg_clone, &status_tx, &ctx).await;
 
                 let mut ticker = tokio::time::interval(Duration::from_secs(60));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -190,6 +199,7 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                         Duration::from_secs(2),
                                         watch_tx.clone(),
                                     ).ok();
+                                    refresh_conflicts(&cfg_clone, &status_tx, &ctx).await;
                                 }
                                 Some(RunnerCommand::SetPaused(paused)) => {
                                     status_tx.send_modify(|s| {
@@ -460,6 +470,44 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                     });
                                     ctx.request_repaint();
                                 }
+                                Some(RunnerCommand::ScanConflicts) => {
+                                    refresh_conflicts(&cfg_clone, &status_tx, &ctx).await;
+                                }
+                                Some(RunnerCommand::ResolveConflict { record, resolution }) => {
+                                    let move_to_trash = {
+                                        let cfg = cfg_clone.read().expect("cfg lock");
+                                        cfg.delete_guard.policy != DeletePolicy::PermanentDelete
+                                    };
+                                    let pair_name = record.pair_name.clone();
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        resolve_conflict(&record, resolution, move_to_trash)
+                                    })
+                                    .await
+                                    .map_err(|e| format!("conflict resolution task panicked: {e}"))
+                                    .and_then(|inner| inner);
+                                    status_tx.send_modify(|s| match res {
+                                        Ok(msg) => {
+                                            s.last_global_msg = msg.clone();
+                                            push_activity(
+                                                &mut s.activity_log,
+                                                &pair_name,
+                                                PairRunState::Synced,
+                                                msg,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            let msg = format!("Conflict resolution error: {err}");
+                                            s.last_global_msg = msg.clone();
+                                            push_activity(
+                                                &mut s.activity_log,
+                                                &pair_name,
+                                                PairRunState::Error,
+                                                msg,
+                                            );
+                                        }
+                                    });
+                                    refresh_conflicts(&cfg_clone, &status_tx, &ctx).await;
+                                }
                                 Some(RunnerCommand::Shutdown) | None => {
                                     break;
                                 }
@@ -695,6 +743,37 @@ async fn execute_pair_with_status(
     .await;
     let _ = prog_task.await;
 
+    let has_conflicts = matches!(&outcome, Ok(r) if r.conflicts > 0);
+    if cfg.notifications_enabled {
+        match &outcome {
+            Ok(report) => {
+                if let Some(reason) = &report.paused_reason {
+                    notify_async(
+                        format!("SyncBear Paused: {}", pair.name),
+                        reason.clone(),
+                        true,
+                    );
+                } else if report.conflicts > 0 {
+                    notify_async(
+                        format!("SyncBear Conflict: {}", pair.name),
+                        format!(
+                            "{} file conflict(s) detected. Open Conflicts tab to resolve.",
+                            report.conflicts
+                        ),
+                        true,
+                    );
+                }
+            }
+            Err(err) => {
+                notify_async(
+                    format!("SyncBear Error: {}", pair.name),
+                    err.clone(),
+                    true,
+                );
+            }
+        }
+    }
+
     status_tx.send_modify(|s| {
         s.active_progress.remove(&pair.id);
         let runtime = match outcome {
@@ -711,6 +790,41 @@ async fn execute_pair_with_status(
             runtime.last_message.clone(),
         );
         s.pair_statuses.insert(pair.id.clone(), runtime);
+    });
+    if has_conflicts {
+        let pairs = cfg.pairs.clone();
+        if let Ok(found) = tokio::task::spawn_blocking(move || {
+            pairs
+                .iter()
+                .flat_map(scan_pair_conflicts)
+                .collect::<Vec<_>>()
+        })
+        .await
+        {
+            status_tx.send_modify(|s| {
+                s.conflicts = found;
+            });
+        }
+    }
+    ctx.request_repaint();
+}
+
+async fn refresh_conflicts(
+    shared_cfg: &Arc<RwLock<AppConfig>>,
+    status_tx: &watch::Sender<RunnerSnapshot>,
+    ctx: &egui::Context,
+) {
+    let pairs = shared_cfg.read().expect("cfg lock").pairs.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        pairs
+            .iter()
+            .flat_map(scan_pair_conflicts)
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    status_tx.send_modify(|s| {
+        s.conflicts = found;
     });
     ctx.request_repaint();
 }
