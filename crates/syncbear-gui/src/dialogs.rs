@@ -77,10 +77,16 @@ pub fn pick_db_file_async(
 pub fn open_folder_in_file_manager(path: &Path) {
     let target = path.to_path_buf();
     std::thread::spawn(move || {
+        #[cfg(target_os = "linux")]
         let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("open").arg(&target).spawn();
+        #[cfg(target_os = "windows")]
+        let _ = std::process::Command::new("explorer").arg(&target).spawn();
     });
 }
 
+#[cfg(target_os = "linux")]
 fn kdialog_pick_folder(initial_dir: Option<&Path>) -> Option<PathBuf> {
     let start = initial_dir
         .filter(|d| d.exists())
@@ -101,6 +107,12 @@ fn kdialog_pick_folder(initial_dir: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn kdialog_pick_folder(_initial_dir: Option<&Path>) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn kdialog_save_file(initial_path: Option<&Path>) -> Option<PathBuf> {
     let start = initial_path
         .map(|p| p.to_string_lossy().to_string())
@@ -118,4 +130,9 @@ fn kdialog_save_file(initial_path: Option<&Path>) -> Option<PathBuf> {
     } else {
         Some(PathBuf::from(s))
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kdialog_save_file(_initial_path: Option<&Path>) -> Option<PathBuf> {
+    None
 }

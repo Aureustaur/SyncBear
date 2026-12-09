@@ -1703,12 +1703,13 @@ mod tests {
 
     #[test]
     fn test_temp_and_conflict_paths() {
-        let p = Path::new("/tmp/docs/report.pdf");
-        assert_eq!(temp_path_for(p), PathBuf::from("/tmp/docs/.report.pdf.syncbear-tmp"));
-        let c = conflict_path_for(p, 1_700_000_000);
+        let base = Path::new("/tmp/docs");
+        let p = base.join("report.pdf");
+        assert_eq!(temp_path_for(&p), base.join(".report.pdf.syncbear-tmp"));
+        let c = conflict_path_for(&p, 1_700_000_000);
         assert_eq!(
             c,
-            PathBuf::from("/tmp/docs/report.syncbear-conflict-20231114-221320.pdf")
+            base.join("report.syncbear-conflict-20231114-221320.pdf")
         );
         assert!(matches_ignore("sub/.report.pdf.syncbear-tmp", &[]));
     }

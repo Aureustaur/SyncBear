@@ -1,6 +1,7 @@
 use eframe::egui;
 use image::imageops::FilterType;
 use image::{GenericImageView, ImageFormat};
+#[cfg(target_os = "linux")]
 use std::sync::LazyLock;
 
 const ICON_PNG: &[u8] = include_bytes!("../../../assets/syncbear-icon.png");
@@ -17,6 +18,7 @@ pub fn load_window_icon() -> Option<egui::IconData> {
     })
 }
 
+#[cfg(target_os = "linux")]
 pub fn load_tray_icon() -> Vec<ksni::Icon> {
     static TRAY_ICON: LazyLock<Option<ksni::Icon>> = LazyLock::new(|| {
         let img = image::load_from_memory_with_format(ICON_PNG, ImageFormat::Png).ok()?;

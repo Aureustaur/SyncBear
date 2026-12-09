@@ -11,7 +11,6 @@ use dialogs::{
 };
 
 use eframe::egui;
-use ksni::blocking::Handle as TrayHandle;
 use runner::{spawn_runner, PairRunState, RunnerCommand, RunnerHandle, RunnerSnapshot};
 use selective::{
     format_bytes, has_excluded_descendant, is_node_checked, toggle_node_selection, ItemPresence,
@@ -25,7 +24,7 @@ use syncbear_core::{
     DeletePolicy, Endpoint, SyncDirection, SyncPair, ThemeMode,
 };
 use theme::{apply_theme, probe_system_theme, AppliedTheme, SystemThemeSnapshot};
-use tray::{spawn_tray, SyncBearTray, TrayEvent};
+use tray::{spawn_tray, TrayController, TrayEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -86,7 +85,7 @@ struct SyncBearGui {
     max_deletes_input: String,
     runner: RunnerHandle,
     tray_rx: Receiver<TrayEvent>,
-    tray_handle: Option<TrayHandle<SyncBearTray>>,
+    tray_handle: Option<TrayController>,
     dialog_tx: mpsc::Sender<DialogResult>,
     dialog_rx: Receiver<DialogResult>,
     logo_texture: Option<egui::TextureHandle>,
@@ -2079,8 +2078,7 @@ impl eframe::App for SyncBearGui {
         if snapshot.global_paused != self.last_tray_paused {
             self.last_tray_paused = snapshot.global_paused;
             if let Some(handle) = &self.tray_handle {
-                let paused = snapshot.global_paused;
-                handle.update(|tray| tray.paused = paused);
+                handle.set_paused(snapshot.global_paused);
             }
         }
 

@@ -11,14 +11,19 @@ env:
 
 jobs:
   build-and-test:
-    name: Check, Clippy, Test & Release Build (Linux)
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Linux desktop & keyring build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -54,5 +59,6 @@ jobs:
       - name: Cargo test
         run: cargo test --workspace
 
-      - name: Cargo release build
+      - name: Cargo release build (Linux)
+        if: runner.os == 'Linux'
         run: cargo build --release --workspace

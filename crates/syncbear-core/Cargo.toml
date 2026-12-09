@@ -9,13 +9,12 @@ base64 = "0.23.1"
 bytes = "1.12.2"
 dirs = "7.0.0"
 futures-util = "0.3.34"
-keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 notify = "8"
 percent-encoding = "2.3.2"
 quick-xml = "0.41.0"
 rand = "0.8.8"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "charset", "system-proxy", "stream", "json"] }
-rusqlite = "0.43.0"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -24,3 +23,12 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "fs", "io-u
 tracing = "0.1.44"
 url = "2.5.9"
 webbrowser = "1.2.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }

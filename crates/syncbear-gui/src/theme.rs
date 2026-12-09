@@ -1,5 +1,4 @@
 use eframe::egui::{self, Color32, CornerRadius, FontId, Stroke, TextStyle, Visuals};
-use std::path::PathBuf;
 use syncbear_core::ThemeMode;
 
 #[derive(Debug, Clone)]
@@ -32,6 +31,7 @@ pub struct AppliedTheme {
     pub danger: Color32,
 }
 
+#[cfg(target_os = "linux")]
 pub fn probe_system_theme() -> SystemThemeSnapshot {
     let kde = read_kdeglobals();
     let (portal_is_dark, portal_accent) = read_portal_appearance();
@@ -42,8 +42,14 @@ pub fn probe_system_theme() -> SystemThemeSnapshot {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn probe_system_theme() -> SystemThemeSnapshot {
+    SystemThemeSnapshot::default()
+}
+
+#[cfg(target_os = "linux")]
 fn read_kdeglobals() -> Option<KdePalette> {
-    let cfg_dir = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let cfg_dir = dirs::config_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     let path = cfg_dir.join("kdeglobals");
     let raw = std::fs::read_to_string(path).ok()?;
     parse_kdeglobals(&raw)
@@ -132,6 +138,7 @@ pub fn parse_kdeglobals(raw: &str) -> Option<KdePalette> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn read_portal_appearance() -> (Option<bool>, Option<Color32>) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
