@@ -16,7 +16,7 @@ use runner::{spawn_runner, PairRunState, RunnerCommand, RunnerHandle, RunnerSnap
 use selective::{
     format_bytes, has_excluded_descendant, is_node_checked, toggle_node_selection, ItemPresence,
 };
-use single_instance::InstanceEvent;
+use single_instance::{InstanceEvent, InstanceGuard};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -90,6 +90,7 @@ struct SyncBearGui {
     tray_rx: Receiver<TrayEvent>,
     tray_handle: Option<TrayController>,
     instance_rx: Option<Receiver<InstanceEvent>>,
+    _instance_guard: Option<InstanceGuard>,
     dialog_tx: mpsc::Sender<DialogResult>,
     dialog_rx: Receiver<DialogResult>,
     logo_texture: Option<egui::TextureHandle>,
@@ -114,7 +115,10 @@ impl SyncBearGui {
         let runner = spawn_runner(cfg.clone(), cc.egui_ctx.clone());
         let (tray_tx, tray_rx) = mpsc::channel();
         let tray_handle = spawn_tray(tray_tx, cc.egui_ctx.clone());
-        let instance_rx = single_instance::start_listener(cc.egui_ctx.clone());
+        let (instance_rx, instance_guard) = match single_instance::start_listener(cc.egui_ctx.clone()) {
+            Some((rx, guard)) => (Some(rx), Some(guard)),
+            None => (None, None),
+        };
         let (dialog_tx, dialog_rx) = mpsc::channel();
         let logo_texture = assets::load_logo_color_image().map(|img| {
             cc.egui_ctx
@@ -169,6 +173,7 @@ impl SyncBearGui {
             tray_rx,
             tray_handle,
             instance_rx,
+            _instance_guard: instance_guard,
             dialog_tx,
             dialog_rx,
             logo_texture,
