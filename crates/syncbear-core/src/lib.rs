@@ -524,6 +524,10 @@ pub struct AppConfig {
     pub theme_mode: ThemeMode,
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
+    /// Opt-in: run through XWayland on a Wayland session so Close can hide the
+    /// window to the tray (native Wayland cannot hide a window).
+    #[serde(default)]
+    pub use_xwayland_for_tray: bool,
     #[serde(default)]
     pub delete_guard: DeleteGuardConfig,
     pub ram_budget: RamBudget,
@@ -541,6 +545,7 @@ impl Default for AppConfig {
             autostart_enabled: false,
             theme_mode: ThemeMode::System,
             notifications_enabled: true,
+            use_xwayland_for_tray: false,
             delete_guard: DeleteGuardConfig::default(),
             ram_budget: RamBudget::default(),
             pairs: Vec::new(),

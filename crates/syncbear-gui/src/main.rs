@@ -48,6 +48,9 @@ struct SyncBearGui {
     cfg: AppConfig,
     status_msg: String,
     hidden_to_tray: bool,
+    hide_supported: bool,
+    backend_label: String,
+    backend_short: String,
     quit_requested: bool,
     last_tray_paused: bool,
     active_tab: ActiveTab,
@@ -149,6 +152,9 @@ impl SyncBearGui {
             cfg,
             status_msg: "Ready".into(),
             hidden_to_tray: false,
+            hide_supported: std::env::var_os("WAYLAND_DISPLAY").is_none(),
+            backend_label: window_backend_label(),
+            backend_short: window_backend_short(),
             quit_requested: false,
             last_tray_paused: false,
             active_tab: ActiveTab::Pairs,
@@ -606,8 +612,14 @@ impl SyncBearGui {
             }
 
             let badge = match self.tray_status {
-                TrayStatus::Syncing => self.sync_badge.as_ref().map(|tex| (tex, "Syncing")),
-                TrayStatus::Error => self.error_badge.as_ref().map(|tex| (tex, "Sync error")),
+                TrayStatus::Syncing => self
+                    .sync_badge
+                    .as_ref()
+                    .map(|tex| (tex, "Syncing")),
+                TrayStatus::Error => self
+                    .error_badge
+                    .as_ref()
+                    .map(|tex| (tex, "Sync error")),
                 TrayStatus::Idle => None,
             };
             if let Some((tex, tip)) = badge {
@@ -1084,6 +1096,48 @@ impl SyncBearGui {
                     )
                     .small()
                     .color(self.applied_theme.muted_text),
+                );
+            }
+            let tray_on = self.cfg.minimize_to_tray;
+            if ui
+                .add_enabled(
+                    tray_on,
+                    egui::Checkbox::new(
+                        &mut self.cfg.use_xwayland_for_tray,
+                        "Run through XWayland on Wayland (needed so Close can hide to the tray)",
+                    ),
+                )
+                .on_hover_text(
+                    "Native Wayland cannot hide a window. XWayland can, but the window may look softer at fractional scaling. Only applies when close-to-tray is on. Restart SyncBear after changing this.",
+                )
+                .changed()
+            {
+                self.save_config();
+            }
+            if !tray_on {
+                ui.label(
+                    egui::RichText::new(
+                        "XWayland only applies when 'Close window to system tray' is on, so the window stays sharp.",
+                    )
+                    .small()
+                    .color(self.applied_theme.muted_text),
+                );
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "Window backend: {}. Restart SyncBear after changing this.",
+                    self.backend_label
+                ))
+                .small()
+                .color(self.applied_theme.muted_text),
+            );
+            if self.cfg.minimize_to_tray && !self.hide_supported {
+                ui.label(
+                    egui::RichText::new(
+                        "Native Wayland cannot hide a window, so Close quits. Tick the XWayland box and restart to hide to the tray.",
+                    )
+                    .small()
+                    .color(self.applied_theme.warning),
                 );
             }
             if ui
@@ -2172,7 +2226,11 @@ impl eframe::App for SyncBearGui {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.cfg.minimize_to_tray && !self.quit_requested && self.tray_handle.is_some() {
+            if self.cfg.minimize_to_tray
+                && self.hide_supported
+                && !self.quit_requested
+                && self.tray_handle.is_some()
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -2225,10 +2283,11 @@ impl eframe::App for SyncBearGui {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             egui::RichText::new(format!(
-                                "RAM {} MB • {} transfers • {} threads",
+                                "RAM {} MB • {} transfers • {} threads • {}",
                                 self.cfg.ram_budget.max_buffer_pool_mb,
                                 self.cfg.ram_budget.max_concurrent_transfers,
-                                self.cfg.ram_budget.worker_threads
+                                self.cfg.ram_budget.worker_threads,
+                                self.backend_short
                             ))
                             .small()
                             .color(self.applied_theme.muted_text),
@@ -2425,6 +2484,17 @@ fn endpoint_label(ep: &Endpoint) -> String {
     }
 }
 
+/// Human-readable name of the running window backend, shown in Settings.
+fn window_backend_label() -> String {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        "Wayland (native)".to_string()
+    } else if std::env::var_os("DISPLAY").is_some() {
+        "X11 (XWayland on a Wayland session)".to_string()
+    } else {
+        "native".to_string()
+    }
+}
+
 /// What the tray icon and header badge should show: an error wins, then syncing.
 fn tray_status_for(snapshot: &RunnerSnapshot) -> TrayStatus {
     if snapshot
@@ -2443,6 +2513,35 @@ fn tray_status_for(snapshot: &RunnerSnapshot) -> TrayStatus {
     } else {
         TrayStatus::Idle
     }
+}
+
+/// Short backend name for the status bar.
+fn window_backend_short() -> String {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        "Wayland".to_string()
+    } else if std::env::var_os("DISPLAY").is_some() {
+        "XWayland".to_string()
+    } else {
+        "native".to_string()
+    }
+}
+
+/// Wayland cannot hide a window: winit's `set_visible` is a no-op there, and a
+/// minimized Wayland window cannot be restored by the app. When the user opts
+/// in, hand the app to XWayland so Close can hide. Dropping `WAYLAND_DISPLAY` is
+/// how winit 0.30 picks X11 (it removed the old `WINIT_UNIX_BACKEND` switch).
+fn prefer_x11_for_tray(use_xwayland: bool) {
+    if !use_xwayland || std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
+    let has_xwayland = std::env::var("DISPLAY")
+        .map(|display| !display.trim().is_empty())
+        .unwrap_or(false);
+    if !has_xwayland {
+        return;
+    }
+    // SAFETY: runs at the top of main, before the event loop and any thread.
+    unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
 }
 
 #[cfg(test)]
@@ -2481,6 +2580,10 @@ mod status_tests {
 }
 
 fn main() -> eframe::Result {
+    let cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
+    // XWayland only helps when the window may hide, so ignore it without close-to-tray.
+    prefer_x11_for_tray(cfg.use_xwayland_for_tray && cfg.minimize_to_tray);
+
     if single_instance::notify_existing() {
         println!("SyncBear is already running. Brought the open window to the front.");
         return Ok(());
