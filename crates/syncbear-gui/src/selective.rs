@@ -1,5 +1,61 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use syncbear_core::{is_path_excluded, normalize_rel_path, DirChild};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemPresence {
+    BothMatch,
+    BothDiffers,
+    ServerOnly,
+    LocalOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedDirChild {
+    pub name: String,
+    pub is_dir: bool,
+    pub local_size: Option<i64>,
+    pub remote_size: Option<i64>,
+    pub presence: ItemPresence,
+}
+
+pub fn merge_local_and_remote_children(
+    local: &[DirChild],
+    remote: &[DirChild],
+) -> Vec<MergedDirChild> {
+    let mut map: BTreeMap<(bool, String), (Option<&DirChild>, Option<&DirChild>)> = BTreeMap::new();
+    for item in local {
+        map.entry((!item.is_dir, item.name.clone())).or_default().0 = Some(item);
+    }
+    for item in remote {
+        map.entry((!item.is_dir, item.name.clone())).or_default().1 = Some(item);
+    }
+
+    map.into_iter()
+        .map(|((not_dir, name), (l_opt, r_opt))| {
+            let is_dir = !not_dir;
+            let (local_size, remote_size, presence) = match (l_opt, r_opt) {
+                (Some(l), Some(r)) => {
+                    let pres = if is_dir || l.size == r.size {
+                        ItemPresence::BothMatch
+                    } else {
+                        ItemPresence::BothDiffers
+                    };
+                    (Some(l.size), Some(r.size), pres)
+                }
+                (None, Some(r)) => (None, Some(r.size), ItemPresence::ServerOnly),
+                (Some(l), None) => (Some(l.size), None, ItemPresence::LocalOnly),
+                (None, None) => unreachable!(),
+            };
+            MergedDirChild {
+                name,
+                is_dir,
+                local_size,
+                remote_size,
+                presence,
+            }
+        })
+        .collect()
+}
 
 pub fn is_node_checked(rel_path: &str, excluded: &[String]) -> bool {
     !is_path_excluded(rel_path, excluded)
@@ -21,7 +77,7 @@ pub fn toggle_node_selection(
     rel_path: &str,
     checked: bool,
     excluded: &mut Vec<String>,
-    tree_cache: &HashMap<String, Vec<DirChild>>,
+    tree_cache: &HashMap<String, Vec<MergedDirChild>>,
 ) {
     let target = normalize_rel_path(rel_path);
     if target.is_empty() {
@@ -107,46 +163,101 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_merge_local_and_remote_children() {
+        let local = vec![
+            DirChild {
+                name: "Docs".into(),
+                is_dir: true,
+                size: 0,
+            },
+            DirChild {
+                name: "a.txt".into(),
+                is_dir: false,
+                size: 10,
+            },
+            DirChild {
+                name: "local_only.txt".into(),
+                is_dir: false,
+                size: 5,
+            },
+        ];
+        let remote = vec![
+            DirChild {
+                name: "Docs".into(),
+                is_dir: true,
+                size: 0,
+            },
+            DirChild {
+                name: "a.txt".into(),
+                is_dir: false,
+                size: 20,
+            },
+            DirChild {
+                name: "server_only.txt".into(),
+                is_dir: false,
+                size: 99,
+            },
+        ];
+
+        let merged = merge_local_and_remote_children(&local, &remote);
+        assert_eq!(merged.len(), 4);
+        assert!(merged[0].is_dir && merged[0].name == "Docs");
+        assert_eq!(merged[0].presence, ItemPresence::BothMatch);
+        assert_eq!(merged[1].name, "a.txt");
+        assert_eq!(merged[1].presence, ItemPresence::BothDiffers);
+        assert_eq!(merged[2].name, "local_only.txt");
+        assert_eq!(merged[2].presence, ItemPresence::LocalOnly);
+        assert_eq!(merged[3].name, "server_only.txt");
+        assert_eq!(merged[3].presence, ItemPresence::ServerOnly);
+    }
+
+    #[test]
     fn test_toggle_node_selection_and_ancestor_split() {
         let mut cache = HashMap::new();
         cache.insert(
             "Projects".into(),
             vec![
-                DirChild {
+                MergedDirChild {
                     name: "SyncBear".into(),
                     is_dir: true,
-                    size: 0,
+                    local_size: Some(0),
+                    remote_size: Some(0),
+                    presence: ItemPresence::BothMatch,
                 },
-                DirChild {
+                MergedDirChild {
                     name: "Archive".into(),
                     is_dir: true,
-                    size: 0,
+                    local_size: None,
+                    remote_size: Some(0),
+                    presence: ItemPresence::ServerOnly,
                 },
             ],
         );
         cache.insert(
             "Projects/SyncBear".into(),
             vec![
-                DirChild {
+                MergedDirChild {
                     name: "src".into(),
                     is_dir: true,
-                    size: 0,
+                    local_size: Some(0),
+                    remote_size: Some(0),
+                    presence: ItemPresence::BothMatch,
                 },
-                DirChild {
+                MergedDirChild {
                     name: "target".into(),
                     is_dir: true,
-                    size: 0,
+                    local_size: None,
+                    remote_size: Some(0),
+                    presence: ItemPresence::ServerOnly,
                 },
             ],
         );
 
         let mut excluded = Vec::new();
-        // Uncheck whole "Projects" folder.
         toggle_node_selection("Projects", false, &mut excluded, &cache);
         assert_eq!(excluded, vec!["Projects"]);
         assert!(!is_node_checked("Projects/SyncBear/src", &excluded));
 
-        // Re-check just "Projects/SyncBear/src": splits "Projects" -> excludes Archive & target.
         toggle_node_selection("Projects/SyncBear/src", true, &mut excluded, &cache);
         assert_eq!(
             excluded,

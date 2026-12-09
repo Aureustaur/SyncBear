@@ -2,11 +2,14 @@ pub mod credentials;
 pub mod engine;
 pub mod providers;
 pub mod timeparse;
+pub mod trash;
 pub mod watcher;
 
 pub use engine::{
-    preview_sync_pair, preview_sync_pair_async, run_sync_pair, run_sync_pair_async,
-    run_sync_pair_async_with_progress, SyncPlanPreview, SyncProgress,
+    preview_sync_pair, preview_sync_pair_async, preview_sync_pair_async_with_guard,
+    preview_sync_pair_with_guard, run_sync_pair, run_sync_pair_async,
+    run_sync_pair_async_with_options, run_sync_pair_async_with_progress, run_sync_pair_with_guard,
+    SyncPlanPreview, SyncProgress,
 };
 pub use providers::{
     build_driver, list_endpoint_dir_children, list_endpoint_subdirs, test_endpoint_connection,
@@ -379,6 +382,43 @@ pub enum ThemeMode {
     Dark,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DeletePolicy {
+    #[default]
+    MoveToTrash,
+    ProtectNoDelete,
+    PermanentDelete,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_bulk_delete_limit() -> usize {
+    25
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteGuardConfig {
+    #[serde(default)]
+    pub policy: DeletePolicy,
+    #[serde(default = "default_true")]
+    pub bulk_guard_enabled: bool,
+    #[serde(default = "default_bulk_delete_limit")]
+    pub max_deletions_per_run: usize,
+}
+
+impl Default for DeleteGuardConfig {
+    fn default() -> Self {
+        Self {
+            policy: DeletePolicy::MoveToTrash,
+            bulk_guard_enabled: true,
+            max_deletions_per_run: default_bulk_delete_limit(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub db_path: PathBuf,
@@ -386,6 +426,8 @@ pub struct AppConfig {
     pub autostart_enabled: bool,
     #[serde(default)]
     pub theme_mode: ThemeMode,
+    #[serde(default)]
+    pub delete_guard: DeleteGuardConfig,
     pub ram_budget: RamBudget,
     pub pairs: Vec<SyncPair>,
 }
@@ -400,6 +442,7 @@ impl Default for AppConfig {
             minimize_to_tray: true,
             autostart_enabled: false,
             theme_mode: ThemeMode::System,
+            delete_guard: DeleteGuardConfig::default(),
             ram_budget: RamBudget::default(),
             pairs: Vec::new(),
         }

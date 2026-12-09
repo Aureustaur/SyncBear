@@ -1,3 +1,4 @@
+use crate::selective::{merge_local_and_remote_children, MergedDirChild};
 use eframe::egui;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
@@ -7,7 +8,7 @@ use syncbear_core::providers::nextcloud::{login_flow_v2_interactive, NextcloudCl
 use syncbear_core::providers::StorageDriver;
 use syncbear_core::timeparse::format_utc_compact;
 use syncbear_core::{
-    list_endpoint_dir_children, list_endpoint_subdirs, run_sync_pair_async_with_progress,
+    list_endpoint_dir_children, list_endpoint_subdirs, run_sync_pair_async_with_options,
     start_pair_watcher, test_endpoint_connection, AppConfig, BufferPool, DirChild, Endpoint,
     SyncPair, SyncProgress, SyncReport,
 };
@@ -56,7 +57,7 @@ pub struct RemoteBrowseState {
 #[derive(Debug, Clone, Default)]
 pub struct SelectiveTreeState {
     pub loading_dirs: HashSet<String>,
-    pub cache: HashMap<String, Vec<DirChild>>,
+    pub cache: HashMap<String, Vec<MergedDirChild>>,
     pub error: Option<String>,
 }
 
@@ -97,7 +98,8 @@ pub enum RunnerCommand {
         gdrive_token: Option<String>,
     },
     ListSelectiveChildren {
-        endpoint: Endpoint,
+        source_endpoint: Endpoint,
+        target_endpoint: Endpoint,
         rel_dir: String,
         nc_password: Option<String>,
         gdrive_token: Option<String>,
@@ -267,7 +269,8 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                     ctx.request_repaint();
                                 }
                                 Some(RunnerCommand::ListSelectiveChildren {
-                                    endpoint,
+                                    source_endpoint,
+                                    target_endpoint,
                                     rel_dir,
                                     nc_password,
                                     gdrive_token,
@@ -279,8 +282,12 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                     });
                                     ctx.request_repaint();
 
-                                    let res = list_dir_children_with_override(
-                                        &endpoint,
+                                    let local_res =
+                                        list_endpoint_dir_children(&source_endpoint, &clean_dir)
+                                            .await
+                                            .unwrap_or_default();
+                                    let remote_res = list_dir_children_with_override(
+                                        &target_endpoint,
                                         &clean_dir,
                                         nc_password,
                                         gdrive_token,
@@ -288,12 +295,26 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                     .await;
                                     status_tx.send_modify(|s| {
                                         s.selective_tree.loading_dirs.remove(&clean_dir);
-                                        match res {
-                                            Ok(children) => {
-                                                s.selective_tree.cache.insert(clean_dir, children);
+                                        match remote_res {
+                                            Ok(remote_children) => {
+                                                let merged = merge_local_and_remote_children(
+                                                    &local_res,
+                                                    &remote_children,
+                                                );
+                                                s.selective_tree.cache.insert(clean_dir, merged);
                                                 s.selective_tree.error = None;
                                             }
                                             Err(err) => {
+                                                // Still show local children even if remote fetch returned an error.
+                                                if !local_res.is_empty() {
+                                                    let merged = merge_local_and_remote_children(
+                                                        &local_res,
+                                                        &[],
+                                                    );
+                                                    s.selective_tree
+                                                        .cache
+                                                        .insert(clean_dir, merged);
+                                                }
                                                 s.selective_tree.error = Some(err);
                                             }
                                         }
@@ -583,7 +604,14 @@ async fn execute_pair_with_status(
         }
     });
 
-    let outcome = run_sync_pair_async_with_progress(db_path, pair, &pool, Some(prog_tx)).await;
+    let outcome = run_sync_pair_async_with_options(
+        db_path,
+        pair,
+        &pool,
+        &cfg.delete_guard,
+        Some(prog_tx),
+    )
+    .await;
     let _ = prog_task.await;
 
     let now_secs = SystemTime::now()

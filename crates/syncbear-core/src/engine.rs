@@ -1,8 +1,8 @@
 use crate::providers::{build_driver, FileEntry, StorageDriver};
 use crate::{
     conflict_path_for, delete_file_state, is_path_excluded, load_pair_file_states,
-    now_epoch_secs, open_state_db, upsert_synced_state, BaselineState, BufferPool, RamBudget,
-    SyncDirection, SyncPair, SyncReport,
+    now_epoch_secs, open_state_db, upsert_synced_state, BaselineState, BufferPool,
+    DeleteGuardConfig, DeletePolicy, RamBudget, SyncDirection, SyncPair, SyncReport,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -160,13 +160,25 @@ pub fn run_sync_pair(
     pair: &SyncPair,
     budget: &RamBudget,
 ) -> Result<SyncReport, String> {
+    run_sync_pair_with_guard(db_path, pair, budget, &DeleteGuardConfig::default())
+}
+
+/// Blocking entrypoint executing any `SyncPair` with an explicit `DeleteGuardConfig`.
+pub fn run_sync_pair_with_guard(
+    db_path: &Path,
+    pair: &SyncPair,
+    budget: &RamBudget,
+    guard: &DeleteGuardConfig,
+) -> Result<SyncReport, String> {
     let pool = BufferPool::from_budget(budget)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(budget.worker_threads)
         .enable_all()
         .build()
         .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
-    rt.block_on(run_sync_pair_async(db_path, pair, &pool))
+    rt.block_on(run_sync_pair_async_with_options(
+        db_path, pair, &pool, guard, None,
+    ))
 }
 
 /// Async entrypoint executing any `SyncPair` bounded by `BufferPool`.
@@ -175,7 +187,7 @@ pub async fn run_sync_pair_async(
     pair: &SyncPair,
     pool: &BufferPool,
 ) -> Result<SyncReport, String> {
-    run_sync_pair_async_with_progress(db_path, pair, pool, None).await
+    run_sync_pair_async_with_options(db_path, pair, pool, &DeleteGuardConfig::default(), None).await
 }
 
 /// Blocking dry-run preview returning planned sync actions without modifying files or SQLite.
@@ -184,13 +196,23 @@ pub fn preview_sync_pair(
     pair: &SyncPair,
     budget: &RamBudget,
 ) -> Result<SyncPlanPreview, String> {
+    preview_sync_pair_with_guard(db_path, pair, budget, &DeleteGuardConfig::default())
+}
+
+/// Blocking dry-run preview honoring `DeleteGuardConfig`.
+pub fn preview_sync_pair_with_guard(
+    db_path: &Path,
+    pair: &SyncPair,
+    budget: &RamBudget,
+    guard: &DeleteGuardConfig,
+) -> Result<SyncPlanPreview, String> {
     budget.validate()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(budget.worker_threads)
         .enable_all()
         .build()
         .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
-    rt.block_on(preview_sync_pair_async(db_path, pair))
+    rt.block_on(preview_sync_pair_async_with_guard(db_path, pair, guard))
 }
 
 /// Async dry-run preview returning planned sync actions without modifying files or SQLite.
@@ -198,16 +220,26 @@ pub async fn preview_sync_pair_async(
     db_path: &Path,
     pair: &SyncPair,
 ) -> Result<SyncPlanPreview, String> {
+    preview_sync_pair_async_with_guard(db_path, pair, &DeleteGuardConfig::default()).await
+}
+
+/// Async dry-run preview honoring `DeleteGuardConfig`.
+pub async fn preview_sync_pair_async_with_guard(
+    db_path: &Path,
+    pair: &SyncPair,
+    guard: &DeleteGuardConfig,
+) -> Result<SyncPlanPreview, String> {
     let planned = plan_pair_ops(db_path, pair, true).await?;
+    let (filtered_ops, mut report) = apply_delete_guard(planned.transfer_ops, planned.report, guard);
     let mut preview = SyncPlanPreview {
         pair_id: pair.id.clone(),
         pair_name: pair.name.clone(),
-        paused_reason: planned.report.paused_reason,
-        skipped: planned.report.skipped,
-        warnings: planned.report.warnings,
+        paused_reason: report.paused_reason.take(),
+        skipped: report.skipped,
+        warnings: report.warnings,
         ..Default::default()
     };
-    for op in planned.transfer_ops {
+    for op in filtered_ops {
         match op {
             EngineOp::Upload { rel_path, .. } => preview.uploads.push(rel_path),
             EngineOp::Download { rel_path, .. } => preview.downloads.push(rel_path),
@@ -227,22 +259,45 @@ pub async fn run_sync_pair_async_with_progress(
     pool: &BufferPool,
     progress_tx: Option<mpsc::UnboundedSender<SyncProgress>>,
 ) -> Result<SyncReport, String> {
+    run_sync_pair_async_with_options(
+        db_path,
+        pair,
+        pool,
+        &DeleteGuardConfig::default(),
+        progress_tx,
+    )
+    .await
+}
+
+/// Async entrypoint executing any `SyncPair` with explicit `DeleteGuardConfig` and progress reporting.
+pub async fn run_sync_pair_async_with_options(
+    db_path: &Path,
+    pair: &SyncPair,
+    pool: &BufferPool,
+    guard: &DeleteGuardConfig,
+    progress_tx: Option<mpsc::UnboundedSender<SyncProgress>>,
+) -> Result<SyncReport, String> {
     let planned = plan_pair_ops(db_path, pair, false).await?;
-    let mut report = planned.report;
+    if planned.report.paused_reason.is_some() {
+        return Ok(planned.report);
+    }
+    let metadata_ops = planned.metadata_ops;
+    let src_driver = planned.src_driver;
+    let dst_driver = planned.dst_driver;
+    let (transfer_ops, mut report) =
+        apply_delete_guard(planned.transfer_ops, planned.report, guard);
     if report.paused_reason.is_some() {
         return Ok(report);
     }
-    let metadata_ops = planned.metadata_ops;
-    let transfer_ops = planned.transfer_ops;
-    let src_driver = planned.src_driver;
-    let dst_driver = planned.dst_driver;
 
+    let move_to_trash = guard.policy == DeletePolicy::MoveToTrash;
     let executed = execute_transfer_ops(
         &pair.id,
         transfer_ops,
         src_driver,
         dst_driver,
         pool.clone(),
+        move_to_trash,
         progress_tx,
     )
     .await?;
@@ -685,12 +740,63 @@ async fn plan_pair_ops(
     })
 }
 
+fn apply_delete_guard(
+    ops: Vec<EngineOp>,
+    mut report: SyncReport,
+    guard: &DeleteGuardConfig,
+) -> (Vec<EngineOp>, SyncReport) {
+    let delete_count = ops
+        .iter()
+        .filter(|op| matches!(op, EngineOp::DeleteLocal { .. } | EngineOp::DeleteRemote { .. }))
+        .count();
+    if delete_count == 0 {
+        return (ops, report);
+    }
+
+    if guard.policy == DeletePolicy::ProtectNoDelete {
+        let mut kept = Vec::with_capacity(ops.len());
+        let mut blocked = 0usize;
+        for op in ops {
+            match op {
+                EngineOp::DeleteLocal { rel_path, .. }
+                | EngineOp::DeleteRemote { rel_path, .. } => {
+                    blocked += 1;
+                    report.skipped += 1;
+                    report.warnings.push(format!(
+                        "Delete Guard blocked deletion of '{rel_path}'"
+                    ));
+                }
+                other => kept.push(other),
+            }
+        }
+        if blocked > 0 {
+            warn!(pair = %report.pair_name, blocked, "Delete Guard blocked deletions");
+        }
+        return (kept, report);
+    }
+
+    let limit = guard.max_deletions_per_run.max(1);
+    if guard.bulk_guard_enabled && delete_count > limit {
+        let msg = format!(
+            "Delete Guard triggered for [{}]: {} planned deletions exceed threshold of {} (no files deleted)",
+            report.pair_name, delete_count, limit
+        );
+        warn!("{msg}");
+        report.paused_reason = Some(msg.clone());
+        report.warnings.push(msg);
+        return (Vec::new(), report);
+    }
+
+    (ops, report)
+}
+
 async fn execute_transfer_ops(
     pair_id: &str,
     ops: Vec<EngineOp>,
     src_driver: Arc<Box<dyn StorageDriver>>,
     dst_driver: Arc<Box<dyn StorageDriver>>,
     pool: BufferPool,
+    move_to_trash: bool,
     progress_tx: Option<mpsc::UnboundedSender<SyncProgress>>,
 ) -> Result<Vec<ExecutedEngineOp>, String> {
     if ops.is_empty() {
@@ -867,11 +973,15 @@ async fn execute_transfer_ops(
                     })
                 }
                 EngineOp::DeleteLocal { rel_path, existing } => {
-                    s_drv.delete_file(&rel_path, Some(&existing)).await?;
+                    s_drv
+                        .delete_file(&rel_path, Some(&existing), move_to_trash)
+                        .await?;
                     Ok(ExecutedEngineOp::DeletedLocal { rel_path })
                 }
                 EngineOp::DeleteRemote { rel_path, existing } => {
-                    d_drv.delete_file(&rel_path, Some(&existing)).await?;
+                    d_drv
+                        .delete_file(&rel_path, Some(&existing), move_to_trash)
+                        .await?;
                     Ok(ExecutedEngineOp::DeletedRemote { rel_path })
                 }
                 EngineOp::RefreshBaseline { .. } | EngineOp::PruneBaseline { .. } => {
@@ -1101,6 +1211,66 @@ mod tests {
         let r3 = run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
         assert_eq!(r3.downloaded, 1);
         assert!(src.join("skip/remote_only.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_delete_guard_protect_and_bulk_threshold() {
+        let root = std::env::temp_dir().join(format!("syncbear-delguard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let db = root.join("state.db");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("f1.txt"), b"1").unwrap();
+        std::fs::write(src.join("f2.txt"), b"2").unwrap();
+        std::fs::write(src.join("f3.txt"), b"3").unwrap();
+
+        let pair = SyncPair {
+            id: "dg-1".into(),
+            name: "Delete Guard Pair".into(),
+            enabled: true,
+            direction: SyncDirection::Bidirectional,
+            source: Endpoint::Local { path: src.clone() },
+            target: Endpoint::Local { path: dst.clone() },
+            db_path_override: None,
+            ignore_patterns: vec![],
+            excluded_paths: vec![],
+        };
+
+        let no_del = DeleteGuardConfig {
+            policy: DeletePolicy::ProtectNoDelete,
+            bulk_guard_enabled: true,
+            max_deletions_per_run: 25,
+        };
+        run_sync_pair_with_guard(&db, &pair, &RamBudget::default(), &no_del).unwrap();
+
+        // Remove all 3 files from target -> ProtectNoDelete keeps all 3 on source.
+        std::fs::remove_file(dst.join("f1.txt")).unwrap();
+        std::fs::remove_file(dst.join("f2.txt")).unwrap();
+        std::fs::remove_file(dst.join("f3.txt")).unwrap();
+
+        let r_blocked =
+            run_sync_pair_with_guard(&db, &pair, &RamBudget::default(), &no_del).unwrap();
+        assert_eq!(r_blocked.deleted_local, 0);
+        assert!(src.join("f1.txt").exists());
+        assert!(src.join("f2.txt").exists());
+        assert!(src.join("f3.txt").exists());
+        assert!(!r_blocked.warnings.is_empty());
+
+        // Bulk threshold = 2: 3 planned deletions pause safely without deleting.
+        let bulk_guard = DeleteGuardConfig {
+            policy: DeletePolicy::PermanentDelete,
+            bulk_guard_enabled: true,
+            max_deletions_per_run: 2,
+        };
+        let r_bulk =
+            run_sync_pair_with_guard(&db, &pair, &RamBudget::default(), &bulk_guard).unwrap();
+        assert!(r_bulk.paused_reason.is_some());
+        assert_eq!(r_bulk.deleted_local, 0);
+        assert!(src.join("f1.txt").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

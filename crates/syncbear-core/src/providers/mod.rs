@@ -50,7 +50,12 @@ pub trait StorageDriver: Send + Sync {
         existing: Option<&FileEntry>,
         pool: &BufferPool,
     ) -> Result<FileEntry, String>;
-    async fn delete_file(&self, rel_path: &str, existing: Option<&FileEntry>) -> Result<(), String>;
+    async fn delete_file(
+        &self,
+        rel_path: &str,
+        existing: Option<&FileEntry>,
+        move_to_trash: bool,
+    ) -> Result<(), String>;
 }
 
 pub struct LocalFsDriver {
@@ -204,12 +209,23 @@ impl StorageDriver for LocalFsDriver {
         })
     }
 
-    async fn delete_file(&self, rel_path: &str, _existing: Option<&FileEntry>) -> Result<(), String> {
+    async fn delete_file(
+        &self,
+        rel_path: &str,
+        _existing: Option<&FileEntry>,
+        move_to_trash: bool,
+    ) -> Result<(), String> {
         let path = self.root.join(rel_path);
         if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-            tokio::fs::remove_file(&path)
-                .await
-                .map_err(|e| format!("delete {}: {e}", path.display()))?;
+            if move_to_trash {
+                tokio::task::spawn_blocking(move || crate::trash::move_to_trash(&path))
+                    .await
+                    .map_err(|e| format!("trash task panicked: {e}"))??;
+            } else {
+                tokio::fs::remove_file(&path)
+                    .await
+                    .map_err(|e| format!("delete {}: {e}", path.display()))?;
+            }
         }
         Ok(())
     }
@@ -312,7 +328,12 @@ impl StorageDriver for NextcloudDriver {
         })
     }
 
-    async fn delete_file(&self, rel_path: &str, _existing: Option<&FileEntry>) -> Result<(), String> {
+    async fn delete_file(
+        &self,
+        rel_path: &str,
+        _existing: Option<&FileEntry>,
+        _move_to_trash: bool,
+    ) -> Result<(), String> {
         self.client()?.delete_remote(rel_path).await
     }
 }

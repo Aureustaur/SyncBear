@@ -786,20 +786,35 @@ impl StorageDriver for GoogleDriveDriver {
         })
     }
 
-    async fn delete_file(&self, rel_path: &str, existing: Option<&FileEntry>) -> Result<(), String> {
+    async fn delete_file(
+        &self,
+        rel_path: &str,
+        existing: Option<&FileEntry>,
+        move_to_trash: bool,
+    ) -> Result<(), String> {
         let Some(file_id) = existing.and_then(|e| e.remote_id.as_deref()) else {
             return Err(format!(
                 "cannot delete Google Drive file '{rel_path}' without remote file ID"
             ));
         };
         let url = format!("{DRIVE_API_BASE}/files/{file_id}?supportsAllDrives=true");
-        let resp = self
-            .send_with_backoff(|tok| {
+        let resp = if move_to_trash {
+            let payload = serde_json::json!({ "trashed": true });
+            self.send_with_backoff(|tok| {
+                self.http
+                    .patch(&url)
+                    .header(AUTHORIZATION, format!("Bearer {tok}"))
+                    .json(&payload)
+            })
+            .await?
+        } else {
+            self.send_with_backoff(|tok| {
                 self.http
                     .delete(&url)
                     .header(AUTHORIZATION, format!("Bearer {tok}"))
             })
-            .await?;
+            .await?
+        };
         let status = resp.status();
         if status.is_success() || status == StatusCode::NOT_FOUND {
             Ok(())

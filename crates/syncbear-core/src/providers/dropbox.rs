@@ -81,6 +81,7 @@ impl StorageDriver for DropboxDriver {
         &self,
         _rel_path: &str,
         _existing: Option<&FileEntry>,
+        _move_to_trash: bool,
     ) -> Result<(), String> {
         Err(self.unconfigured_err())
     }

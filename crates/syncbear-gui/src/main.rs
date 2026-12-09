@@ -13,14 +13,15 @@ use eframe::egui;
 use ksni::blocking::Handle as TrayHandle;
 use runner::{spawn_runner, PairRunState, RunnerCommand, RunnerHandle, RunnerSnapshot};
 use selective::{
-    format_bytes, has_excluded_descendant, is_node_checked, toggle_node_selection,
+    format_bytes, has_excluded_descendant, is_node_checked, toggle_node_selection, ItemPresence,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use syncbear_core::{
     credentials, expand_tilde, install_autostart_service, is_autostart_installed, open_state_db,
-    remove_autostart_service, AppConfig, Endpoint, SyncDirection, SyncPair, ThemeMode,
+    remove_autostart_service, AppConfig, DeletePolicy, Endpoint, SyncDirection, SyncPair,
+    ThemeMode,
 };
 use theme::{apply_theme, probe_system_theme, AppliedTheme, SystemThemeSnapshot};
 use tray::{spawn_tray, SyncBearTray, TrayEvent};
@@ -72,6 +73,7 @@ struct SyncBearGui {
     workers_input: String,
     threads_input: String,
     chunk_kb_input: String,
+    max_deletes_input: String,
     runner: RunnerHandle,
     tray_rx: Receiver<TrayEvent>,
     tray_handle: Option<TrayHandle<SyncBearTray>>,
@@ -111,6 +113,7 @@ impl SyncBearGui {
             workers_input: cfg.ram_budget.max_concurrent_transfers.to_string(),
             threads_input: cfg.ram_budget.worker_threads.to_string(),
             chunk_kb_input: cfg.ram_budget.chunk_size_kb.to_string(),
+            max_deletes_input: cfg.delete_guard.max_deletions_per_run.to_string(),
             last_theme_mode: cfg.theme_mode,
             cfg_path,
             cfg,
@@ -311,10 +314,13 @@ impl SyncBearGui {
         self.request_selective_children("");
     }
 
-    fn selective_endpoint_and_creds(&self) -> (Endpoint, Option<String>, Option<String>) {
+    fn selective_endpoints_and_creds(&self) -> (Endpoint, Endpoint, Option<String>, Option<String>) {
         match self.selective_target {
             SelectiveTarget::Wizard => {
-                let ep = self.build_wizard_target();
+                let src = Endpoint::Local {
+                    path: expand_tilde(&PathBuf::from(self.local_dir.trim())),
+                };
+                let dst = self.build_wizard_target();
                 let nc_pw = if self.target_kind == 0 && !self.nc_password.is_empty() {
                     Some(self.nc_password.clone())
                 } else {
@@ -325,27 +331,30 @@ impl SyncBearGui {
                 } else {
                     None
                 };
-                (ep, nc_pw, gd_tok)
+                (src, dst, nc_pw, gd_tok)
             }
             SelectiveTarget::ExistingPair(idx) => {
-                let ep = self
-                    .cfg
-                    .pairs
-                    .get(idx)
-                    .map(|p| p.target.clone())
-                    .unwrap_or_else(|| self.build_wizard_target());
-                (ep, None, None)
+                if let Some(pair) = self.cfg.pairs.get(idx) {
+                    (pair.source.clone(), pair.target.clone(), None, None)
+                } else {
+                    let src = Endpoint::Local {
+                        path: expand_tilde(&PathBuf::from(self.local_dir.trim())),
+                    };
+                    (src, self.build_wizard_target(), None, None)
+                }
             }
         }
     }
 
     fn request_selective_children(&self, rel_dir: &str) {
-        let (endpoint, nc_password, gdrive_token) = self.selective_endpoint_and_creds();
+        let (source_endpoint, target_endpoint, nc_password, gdrive_token) =
+            self.selective_endpoints_and_creds();
         let _ = self
             .runner
             .cmd_tx
             .send(RunnerCommand::ListSelectiveChildren {
-                endpoint,
+                source_endpoint,
+                target_endpoint,
                 rel_dir: rel_dir.to_string(),
                 nc_password,
                 gdrive_token,
@@ -422,6 +431,10 @@ impl SyncBearGui {
         if let Ok(kb) = self.chunk_kb_input.trim().parse::<usize>() {
             self.cfg.ram_budget.chunk_size_kb = kb;
         }
+        if let Ok(max_del) = self.max_deletes_input.trim().parse::<usize>() {
+            self.cfg.delete_guard.max_deletions_per_run = max_del.max(1);
+            self.max_deletes_input = self.cfg.delete_guard.max_deletions_per_run.to_string();
+        }
         self.save_config();
     }
 
@@ -467,6 +480,12 @@ impl SyncBearGui {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Quit").clicked() {
+                    self.quit_requested = true;
+                    let _ = self.runner.cmd_tx.send(RunnerCommand::Shutdown);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+
                 egui::ComboBox::from_id_salt("theme_selector")
                     .width(96.0)
                     .selected_text(match self.cfg.theme_mode {
@@ -764,6 +783,86 @@ impl SyncBearGui {
         ui.add_space(10.0);
 
         card.show(ui, |ui| {
+            ui.strong("Delete Guard & Trash Safety");
+            ui.add_space(4.0);
+            egui::Grid::new("delete_guard_grid")
+                .num_columns(2)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("When a synced file is deleted:");
+                    egui::ComboBox::from_id_salt("delete_policy_combo")
+                        .selected_text(match self.cfg.delete_guard.policy {
+                            DeletePolicy::MoveToTrash => "Move to Trash / Recycle Bin",
+                            DeletePolicy::ProtectNoDelete => "Block all deletions (Delete Guard)",
+                            DeletePolicy::PermanentDelete => "Delete permanently",
+                        })
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(
+                                    &mut self.cfg.delete_guard.policy,
+                                    DeletePolicy::MoveToTrash,
+                                    "Move to Trash / Recycle Bin",
+                                )
+                                .changed()
+                            {
+                                self.save_config();
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut self.cfg.delete_guard.policy,
+                                    DeletePolicy::ProtectNoDelete,
+                                    "Block all deletions (Delete Guard)",
+                                )
+                                .changed()
+                            {
+                                self.save_config();
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut self.cfg.delete_guard.policy,
+                                    DeletePolicy::PermanentDelete,
+                                    "Delete permanently",
+                                )
+                                .changed()
+                            {
+                                self.save_config();
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Bulk delete threshold:");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut self.cfg.delete_guard.bulk_guard_enabled,
+                                "Pause if deletions exceed:",
+                            )
+                            .changed()
+                        {
+                            self.save_config();
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.max_deletes_input)
+                                .desired_width(64.0),
+                        );
+                        if ui.button("Save").clicked() {
+                            self.save_settings_inputs();
+                        }
+                    });
+                    ui.end_row();
+                });
+            ui.label(
+                egui::RichText::new(
+                    "Local files go to ~/.local/share/Trash; Google Drive moves deleted files to Drive Trash.",
+                )
+                .small()
+                .color(self.applied_theme.muted_text),
+            );
+        });
+
+        ui.add_space(10.0);
+
+        card.show(ui, |ui| {
             ui.strong("Desktop Integration");
             ui.add_space(4.0);
             if ui
@@ -866,6 +965,7 @@ impl SyncBearGui {
             return;
         }
         let mut open = self.show_wizard;
+        let mut close_now = false;
         let title = if self.editing_pair_idx.is_some() {
             "Edit Sync Pair"
         } else {
@@ -1115,7 +1215,11 @@ impl SyncBearGui {
                     };
                     if ui.button(save_label).clicked() {
                         self.add_or_update_pair_from_wizard();
-                        self.show_wizard = false;
+                        close_now = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.editing_pair_idx = None;
+                        close_now = true;
                     }
                 });
 
@@ -1139,7 +1243,7 @@ impl SyncBearGui {
                     };
                 }
             });
-        self.show_wizard = open;
+        self.show_wizard = open && !close_now;
     }
 
     fn draw_remote_browser_window(&mut self, ctx: &egui::Context, snapshot: &RunnerSnapshot) {
@@ -1147,6 +1251,7 @@ impl SyncBearGui {
             return;
         }
         let mut open = self.show_remote_browser;
+        let mut cancel_clicked = false;
         let mut navigate_to: Option<String> = None;
         let mut choose_path: Option<String> = None;
 
@@ -1209,7 +1314,7 @@ impl SyncBearGui {
                     }
                     if ui.button("Cancel").clicked() {
                         choose_path = None;
-                        self.show_remote_browser = false;
+                        cancel_clicked = true;
                     }
                 });
             });
@@ -1220,7 +1325,7 @@ impl SyncBearGui {
         if let Some(selected) = choose_path {
             self.remote_or_mount = selected;
             self.show_remote_browser = false;
-        } else if !open {
+        } else if cancel_clicked || !open {
             self.show_remote_browser = false;
         }
     }
@@ -1230,7 +1335,7 @@ impl SyncBearGui {
             return;
         }
         let mut open = self.show_selective_sync;
-        let (endpoint, _, _) = self.selective_endpoint_and_creds();
+        let (source_ep, target_ep, _, _) = self.selective_endpoints_and_creds();
         let mut dirs_to_fetch: Vec<String> = Vec::new();
         let mut apply_clicked = false;
         let mut cancel_clicked = false;
@@ -1239,26 +1344,57 @@ impl SyncBearGui {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(520.0)
-            .default_height(460.0)
+            .default_width(620.0)
+            .default_height(490.0)
             .show(ctx, |ui| {
                 ui.label(
-                    egui::RichText::new(format!("Target: {}", endpoint_label(&endpoint)))
-                        .monospace()
-                        .small(),
+                    egui::RichText::new(format!(
+                        "Local: {}  |  Server/Target: {}",
+                        endpoint_label(&source_ep),
+                        endpoint_label(&target_ep)
+                    ))
+                    .monospace()
+                    .small(),
                 );
                 ui.label(
                     egui::RichText::new(
-                        "Unchecked folders and files will not be downloaded or synced. Existing items on the server will not be deleted.",
+                        "Compares your local folder against the server. Unchecked folders/files are skipped during sync and will NOT be deleted from the server.",
                     )
                     .small()
                     .color(self.applied_theme.muted_text),
                 );
                 ui.add_space(4.0);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Select All").clicked() {
                         self.selective_excluded_draft.clear();
+                    }
+                    if ui.button("Uncheck All").clicked() {
+                        if let Some(root_items) = snapshot.selective_tree.cache.get("") {
+                            self.selective_excluded_draft =
+                                root_items.iter().map(|c| c.name.clone()).collect();
+                            self.selective_excluded_draft.sort();
+                            self.selective_excluded_draft.dedup();
+                        }
+                    }
+                    if ui.button("Exclude Server-Only").clicked() {
+                        for (parent, items) in &snapshot.selective_tree.cache {
+                            for child in items {
+                                if child.presence == ItemPresence::ServerOnly {
+                                    let rel = if parent.is_empty() {
+                                        child.name.clone()
+                                    } else {
+                                        format!("{parent}/{}", child.name)
+                                    };
+                                    toggle_node_selection(
+                                        &rel,
+                                        false,
+                                        &mut self.selective_excluded_draft,
+                                        &snapshot.selective_tree.cache,
+                                    );
+                                }
+                            }
+                        }
                     }
                     if ui.button("Refresh").clicked() {
                         let _ = self.runner.cmd_tx.send(RunnerCommand::ClearSelectiveCache);
@@ -1289,7 +1425,7 @@ impl SyncBearGui {
                     .inner_margin(egui::Margin::same(8));
 
                 tree_frame.show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
                         render_selective_tree_level(
                             ui,
                             "",
@@ -1364,7 +1500,7 @@ fn render_selective_tree_level(
 
     if children.is_empty() && parent_rel.is_empty() {
         ui.label(
-            egui::RichText::new("This folder is empty.")
+            egui::RichText::new("This folder is empty locally and on the server.")
                 .small()
                 .color(theme.muted_text),
         );
@@ -1422,14 +1558,60 @@ fn render_selective_tree_level(
                 }
             } else {
                 ui.label(&child.name);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(format_bytes(child.size))
-                            .small()
-                            .color(theme.muted_text),
-                    );
-                });
             }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (status_text, status_color) = match child.presence {
+                    ItemPresence::BothMatch => {
+                        if child.is_dir {
+                            ("Local & Server".to_string(), theme.success)
+                        } else {
+                            (
+                                format!(
+                                    "In sync ({})",
+                                    format_bytes(child.remote_size.unwrap_or(0))
+                                ),
+                                theme.success,
+                            )
+                        }
+                    }
+                    ItemPresence::BothDiffers => (
+                        format!(
+                            "Differs ({} vs {})",
+                            format_bytes(child.local_size.unwrap_or(0)),
+                            format_bytes(child.remote_size.unwrap_or(0))
+                        ),
+                        theme.warning,
+                    ),
+                    ItemPresence::ServerOnly => {
+                        if child.is_dir {
+                            ("Server only".to_string(), theme.accent)
+                        } else {
+                            (
+                                format!(
+                                    "Server only ({})",
+                                    format_bytes(child.remote_size.unwrap_or(0))
+                                ),
+                                theme.accent,
+                            )
+                        }
+                    }
+                    ItemPresence::LocalOnly => {
+                        if child.is_dir {
+                            ("Local only".to_string(), theme.muted_text)
+                        } else {
+                            (
+                                format!(
+                                    "Local only ({})",
+                                    format_bytes(child.local_size.unwrap_or(0))
+                                ),
+                                theme.muted_text,
+                            )
+                        }
+                    }
+                };
+                ui.label(egui::RichText::new(status_text).small().color(status_color));
+            });
         });
 
         if child.is_dir && expanded.contains(&child_rel) {
@@ -1483,6 +1665,7 @@ impl eframe::App for SyncBearGui {
         while let Ok(ev) = self.tray_rx.try_recv() {
             match ev {
                 TrayEvent::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     self.hidden_to_tray = false;
@@ -1515,6 +1698,7 @@ impl eframe::App for SyncBearGui {
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.cfg.minimize_to_tray && !self.quit_requested {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.hidden_to_tray = true;
                 self.status_msg = "Minimized to tray (background sync active)".into();

@@ -4,9 +4,10 @@ use std::path::PathBuf;
 use syncbear_core::providers::nextcloud::login_flow_v2_interactive;
 use syncbear_core::{
     credentials, expand_tilde, install_autostart_service, is_autostart_installed, open_state_db,
-    preview_sync_pair, remove_autostart_service, run_sync_pair, run_sync_pair_async,
-    start_pair_watcher, systemd_unit_path, test_endpoint_connection, AppConfig, BufferPool,
-    Endpoint, RamBudget, SyncDirection, SyncPair, SyncPlanPreview, SyncReport,
+    preview_sync_pair_with_guard, remove_autostart_service, run_sync_pair_async_with_options,
+    run_sync_pair_with_guard, start_pair_watcher, systemd_unit_path, test_endpoint_connection,
+    AppConfig, BufferPool, Endpoint, RamBudget, SyncDirection, SyncPair, SyncPlanPreview,
+    SyncReport,
 };
 
 #[derive(Parser)]
@@ -353,7 +354,15 @@ fn run_daemon(cfg: &AppConfig, interval_secs: u64) {
                 _ = ticker.tick() => {
                     for pair in cfg.pairs.iter().filter(|p| p.enabled) {
                         let db_path = pair.db_path_override.as_deref().unwrap_or(&cfg.db_path);
-                        match run_sync_pair_async(db_path, pair, &pool).await {
+                        match run_sync_pair_async_with_options(
+                            db_path,
+                            pair,
+                            &pool,
+                            &cfg.delete_guard,
+                            None,
+                        )
+                        .await
+                        {
                             Ok(report) => print_report(&report),
                             Err(e) => eprintln!("[{}] daemon sync error: {e}", pair.name),
                         }
@@ -363,7 +372,15 @@ fn run_daemon(cfg: &AppConfig, interval_secs: u64) {
                     if let Some(pair_id) = maybe_id {
                         if let Some(pair) = cfg.pairs.iter().find(|p| p.id == pair_id && p.enabled) {
                             let db_path = pair.db_path_override.as_deref().unwrap_or(&cfg.db_path);
-                            match run_sync_pair_async(db_path, pair, &pool).await {
+                            match run_sync_pair_async_with_options(
+                                db_path,
+                                pair,
+                                &pool,
+                                &cfg.delete_guard,
+                                None,
+                            )
+                            .await
+                            {
                                 Ok(report) => print_report(&report),
                                 Err(e) => eprintln!("[{}] watcher sync error: {e}", pair.name),
                             }
@@ -397,6 +414,11 @@ fn main() {
                 budget.chunk_size_kb,
                 budget.max_concurrent_transfers,
                 budget.worker_threads,
+            );
+            println!("Delete Guard: {:?} | Bulk limit: {} (enabled: {})",
+                cfg.delete_guard.policy,
+                cfg.delete_guard.max_deletions_per_run,
+                cfg.delete_guard.bulk_guard_enabled,
             );
             println!("Configured pairs: {}", cfg.pairs.len());
         }
@@ -432,7 +454,7 @@ fn main() {
                 for pair in targets {
                     let db_path = pair.db_path_override.as_deref().unwrap_or(&cfg.db_path);
                     if dry_run {
-                        match preview_sync_pair(db_path, pair, &budget) {
+                        match preview_sync_pair_with_guard(db_path, pair, &budget, &cfg.delete_guard) {
                             Ok(preview) => print_preview(&preview),
                             Err(e) => {
                                 eprintln!("[{}] dry-run failed: {e}", pair.name);
@@ -440,7 +462,7 @@ fn main() {
                             }
                         }
                     } else {
-                        match run_sync_pair(db_path, pair, &budget) {
+                        match run_sync_pair_with_guard(db_path, pair, &budget, &cfg.delete_guard) {
                             Ok(report) => print_report(&report),
                             Err(e) => {
                                 eprintln!("[{}] sync failed: {e}", pair.name);
