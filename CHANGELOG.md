@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Linux packages in the release:** the release workflow now builds a `.deb`, an `.rpm` and an Arch `.pkg.tar.zst` with nFPM, and attaches each one plus a checksum to the release, so Linux users can install without building.
 
+### Changed
+
+- **Install steps follow the release:** the README install commands match any file version (`syncbear_*_amd64.deb`), and the release workflow writes each release's download table from the names it built, so no file name rots after a version bump.
+
 ### Removed
 
 - **`packaging/PKGBUILD`:** the nFPM file (`packaging/nfpm.yaml`) is now the only definition of the Arch package, so the release package and a source build cannot list different files or dependencies.

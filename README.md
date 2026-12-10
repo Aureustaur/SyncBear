@@ -79,15 +79,15 @@ cargo build --release --workspace
 
 ### Install from a Release Package (Linux)
 
-Download the file from the [**Releases**](https://github.com/Aureustaur/SyncBear/releases) page. Check that the file name matches the asset in the table below, then install it by its full path.
+Download the file from the [**Releases**](https://github.com/Aureustaur/SyncBear/releases) page. The file name holds the version, so it changes with each release. Check that the name starts with `syncbear`, then install the file by its full path. The commands below match the name of any version.
 
 | Platform | Asset | Install |
 | :--- | :--- | :--- |
-| Debian, Ubuntu | `syncbear_1.0.0-1_amd64.deb` | `sudo apt install ./syncbear_1.0.0-1_amd64.deb` |
-| Fedora, RHEL | `syncbear-1.0.0-1.x86_64.rpm` | `sudo dnf install ./syncbear-1.0.0-1.x86_64.rpm` |
-| Arch, CachyOS | `syncbear-1.0.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./syncbear-1.0.0-1-x86_64.pkg.tar.zst` |
+| Debian, Ubuntu | `syncbear_<version>-1_amd64.deb` | `sudo apt install ./syncbear_*_amd64.deb` |
+| Fedora, RHEL | `syncbear-<version>-1.x86_64.rpm` | `sudo dnf install ./syncbear-*.x86_64.rpm` |
+| Arch, CachyOS | `syncbear-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./syncbear-*-x86_64.pkg.tar.zst` |
 
-Each asset has a `.sha256` file next to it. To check the download, run `sha256sum -c syncbear_1.0.0-1_amd64.deb.sha256` in the folder that holds both files. The packages install `/usr/bin/syncbear`, `/usr/bin/syncbear-gui`, the app launcher and the icon.
+Keep one version of each file in the download folder, because each command needs one match. Each asset has a `.sha256` file next to it. To check the download, run `sha256sum -c ./*.sha256` in the folder that holds the files. The packages install `/usr/bin/syncbear`, `/usr/bin/syncbear-gui`, the app launcher and the icon.
 
 ### Local Install & Build Auto-Sync (Arch / CachyOS)
 

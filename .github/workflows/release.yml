@@ -122,7 +122,7 @@ jobs:
           for pkg in dist/syncbear_*.deb dist/syncbear-*.rpm dist/syncbear-*.pkg.tar.zst; do
             (cd dist && sha256sum "$(basename "$pkg")" > "$(basename "$pkg").sha256")
           done
-          PACKAGES=$(ls dist/syncbear_*.deb dist/syncbear-*.rpm dist/syncbear-*.pkg.tar.zst)
+          PACKAGES="$(ls dist/syncbear_*.deb) $(ls dist/syncbear-*.rpm) $(ls dist/syncbear-*.pkg.tar.zst)"
           CHECKSUMS=$(ls dist/syncbear_*.deb.sha256 dist/syncbear-*.rpm.sha256 dist/syncbear-*.pkg.tar.zst.sha256)
           {
             echo "PACKAGES<<EOF"
@@ -132,6 +132,28 @@ jobs:
             echo "$CHECKSUMS"
             echo "EOF"
           } >> "$GITHUB_ENV"
+          # Write the download table from the names this run built, so a new
+          # release never carries the file names of an older one.
+          {
+            echo "## Download"
+            echo
+            echo "| Platform | Asset | Install |"
+            echo "| :--- | :--- | :--- |"
+            for pkg in $PACKAGES; do
+              name=$(basename "$pkg")
+              case "$name" in
+                *.deb) platform="Debian, Ubuntu"; installer="apt install" ;;
+                *.rpm) platform="Fedora, RHEL"; installer="dnf install" ;;
+                *.pkg.tar.zst) platform="Arch, CachyOS"; installer="pacman -U" ;;
+              esac
+              echo "| $platform | \`$name\` | \`sudo $installer ./$name\` |"
+            done
+            echo
+            echo "Download the file from this page. The file name holds the version. Check that the name starts with \`syncbear\`, then install the file by its full path."
+            echo
+            echo "Each asset has a \`.sha256\` file next to it. To check the download, run \`sha256sum -c ./*.sha256\` in the folder that holds the files."
+          } > dist/download-notes.md
+          cat dist/download-notes.md
 
       - name: Package Windows zip
         if: matrix.archive == 'zip'
@@ -157,7 +179,11 @@ jobs:
         shell: bash
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "SyncBear $TAG" --notes "Release $TAG"
+            if [ -f dist/download-notes.md ]; then
+              gh release create "$TAG" --title "SyncBear $TAG" --notes-file dist/download-notes.md
+            else
+              gh release create "$TAG" --title "SyncBear $TAG" --generate-notes
+            fi
           fi
           files=("$ARCHIVE" "$CHECKSUM")
           if [ -n "${PACKAGES:-}" ]; then
