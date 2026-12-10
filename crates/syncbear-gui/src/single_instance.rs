@@ -5,12 +5,16 @@
 //! come to the front, and then exits instead of opening a second window.
 
 use eframe::egui;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+#[cfg(unix)]
+use std::sync::mpsc;
+use std::sync::mpsc::Receiver;
 
 #[derive(Debug, Clone, Copy)]
 pub enum InstanceEvent {
     /// Another launch asked this instance to show its window.
+    #[cfg_attr(not(unix), allow(dead_code))]
     Show,
 }
 

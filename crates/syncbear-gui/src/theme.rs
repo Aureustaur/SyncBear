@@ -55,6 +55,7 @@ fn read_kdeglobals() -> Option<KdePalette> {
     parse_kdeglobals(&raw)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_kdeglobals(raw: &str) -> Option<KdePalette> {
     let mut section = String::new();
     let mut window_bg = None;
@@ -203,6 +204,7 @@ fn read_portal_appearance() -> (Option<bool>, Option<Color32>) {
     })
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_rgb_triple(val: &str) -> Option<Color32> {
     let mut parts = val.split(',').map(|p| p.trim().parse::<u8>().ok());
     let r = parts.next()??;
