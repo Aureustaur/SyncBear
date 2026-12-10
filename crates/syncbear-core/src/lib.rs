@@ -2,6 +2,7 @@ pub mod conflicts;
 pub mod credentials;
 pub mod engine;
 pub mod filestatus;
+pub mod listing_cache;
 pub mod providers;
 pub mod timeparse;
 pub mod trash;
@@ -749,6 +750,14 @@ pub fn open_state_db(db_path: &Path) -> Result<Connection> {
         );
         CREATE INDEX IF NOT EXISTS idx_file_states_pair_status
             ON file_states (pair_id, status);
+        CREATE TABLE IF NOT EXISTS folder_listings (
+            cache_key TEXT NOT NULL,
+            rel_dir TEXT NOT NULL,
+            etag TEXT NOT NULL,
+            children TEXT NOT NULL,
+            run_id INTEGER NOT NULL,
+            PRIMARY KEY (cache_key, rel_dir)
+        );
     ",
     )?;
     Ok(conn)

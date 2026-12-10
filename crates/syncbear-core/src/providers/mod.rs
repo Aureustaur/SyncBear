@@ -4,6 +4,7 @@ pub mod nextcloud;
 
 use crate::providers::dropbox::DropboxDriver;
 use crate::providers::gdrive::GoogleDriveDriver;
+use crate::listing_cache::ListingCache;
 use crate::providers::nextcloud::NextcloudClient;
 use crate::{
     collect_local_files_with_scan, expand_tilde, stream_copy_bounded, BufferPool, Endpoint,
@@ -247,6 +248,7 @@ pub struct NextcloudDriver {
     base_url: String,
     remote_path: String,
     username: String,
+    cache: Option<Arc<ListingCache>>,
 }
 
 impl NextcloudDriver {
@@ -255,7 +257,14 @@ impl NextcloudDriver {
             base_url,
             remote_path,
             username,
+            cache: None,
         }
+    }
+
+    /// Save folder listings in this cache, and reuse them on the next run.
+    fn with_cache(mut self, cache: Option<Arc<ListingCache>>) -> Self {
+        self.cache = cache;
+        self
     }
 
     fn client(&self) -> Result<NextcloudClient, String> {
@@ -267,6 +276,7 @@ pub struct WebDavDriver {
     url: String,
     remote_path: String,
     username: String,
+    cache: Option<Arc<ListingCache>>,
 }
 
 impl WebDavDriver {
@@ -275,7 +285,14 @@ impl WebDavDriver {
             url,
             remote_path,
             username,
+            cache: None,
         }
+    }
+
+    /// Save folder listings in this cache, and reuse them on the next run.
+    fn with_cache(mut self, cache: Option<Arc<ListingCache>>) -> Self {
+        self.cache = cache;
+        self
     }
 
     fn client(&self) -> Result<NextcloudClient, String> {
@@ -287,8 +304,16 @@ async fn dav_list_files(
     client: NextcloudClient,
     ignores: &[String],
     scan: Option<Arc<ScanCounter>>,
+    cache: Option<&ListingCache>,
 ) -> Result<Vec<FileEntry>, String> {
-    let entries = client.list_remote(ignores, scan.as_deref()).await?;
+    let entries = match cache {
+        Some(cache) => {
+            client
+                .list_remote_cached(ignores, scan.as_deref(), cache)
+                .await?
+        }
+        None => client.list_remote(ignores, scan.as_deref()).await?,
+    };
     Ok(entries
         .into_iter()
         .map(|e| FileEntry {
@@ -354,7 +379,7 @@ impl StorageDriver for NextcloudDriver {
         ignores: &[String],
         scan: Option<Arc<ScanCounter>>,
     ) -> Result<Vec<FileEntry>, String> {
-        dav_list_files(self.client()?, ignores, scan).await
+        dav_list_files(self.client()?, ignores, scan, self.cache.as_deref()).await
     }
 
     async fn download_to_local(
@@ -416,7 +441,7 @@ impl StorageDriver for WebDavDriver {
         ignores: &[String],
         scan: Option<Arc<ScanCounter>>,
     ) -> Result<Vec<FileEntry>, String> {
-        dav_list_files(self.client()?, ignores, scan).await
+        dav_list_files(self.client()?, ignores, scan, self.cache.as_deref()).await
     }
 
     async fn download_to_local(
@@ -451,6 +476,15 @@ impl StorageDriver for WebDavDriver {
 }
 
 pub fn build_driver(endpoint: &Endpoint) -> Result<Box<dyn StorageDriver>, String> {
+    build_driver_cached(endpoint, None)
+}
+
+/// Build a driver. A WebDAV or Nextcloud endpoint saves its folder listings
+/// in `cache`, so the next scan reads only the folders that changed.
+pub fn build_driver_cached(
+    endpoint: &Endpoint,
+    cache: Option<Arc<ListingCache>>,
+) -> Result<Box<dyn StorageDriver>, String> {
     match endpoint {
         Endpoint::Local { path } => Ok(Box::new(LocalFsDriver::new(endpoint.clone(), path))),
         Endpoint::NasSmb { mount_path, .. } => {
@@ -460,20 +494,18 @@ pub fn build_driver(endpoint: &Endpoint) -> Result<Box<dyn StorageDriver>, Strin
             base_url,
             remote_path,
             username,
-        } => Ok(Box::new(NextcloudDriver::new(
-            base_url.clone(),
-            remote_path.clone(),
-            username.clone(),
-        ))),
+        } => Ok(Box::new(
+            NextcloudDriver::new(base_url.clone(), remote_path.clone(), username.clone())
+                .with_cache(cache),
+        )),
         Endpoint::WebDav {
             url,
             remote_path,
             username,
-        } => Ok(Box::new(WebDavDriver::new(
-            url.clone(),
-            remote_path.clone(),
-            username.clone(),
-        ))),
+        } => Ok(Box::new(
+            WebDavDriver::new(url.clone(), remote_path.clone(), username.clone())
+                .with_cache(cache),
+        )),
         Endpoint::GoogleDrive {
             folder_id,
             remote_path,

@@ -1,4 +1,5 @@
-use crate::providers::{build_driver, FileEntry, StorageDriver};
+use crate::listing_cache::ListingCache;
+use crate::providers::{build_driver, build_driver_cached, FileEntry, StorageDriver};
 use crate::{
     conflict_path_for, delete_file_state, is_path_excluded, load_pair_file_states,
     normalize_rel_path, now_epoch_secs, open_state_db, upsert_synced_state, BaselineState,
@@ -722,8 +723,18 @@ async fn plan_pair_ops(
         ..Default::default()
     };
 
-    let src_driver: Arc<Box<dyn StorageDriver>> = Arc::new(build_driver(&pair.source)?);
-    let dst_driver: Arc<Box<dyn StorageDriver>> = Arc::new(build_driver(&pair.target)?);
+    // Keep the remote folder listings, so the next scan reads only the folders
+    // that changed since this one. A local endpoint ignores the cache, and a
+    // read-only preview does not touch the state database.
+    let listing_cache = if read_only_db {
+        None
+    } else {
+        ListingCache::open(db_path, now_epoch_secs() as i64).ok()
+    };
+    let src_driver: Arc<Box<dyn StorageDriver>> =
+        Arc::new(build_driver_cached(&pair.source, listing_cache.clone())?);
+    let dst_driver: Arc<Box<dyn StorageDriver>> =
+        Arc::new(build_driver_cached(&pair.target, listing_cache)?);
 
     if !pair.source.is_ready() || !pair.target.is_ready() {
         let msg = format!(

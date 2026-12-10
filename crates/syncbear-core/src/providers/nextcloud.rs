@@ -3,7 +3,9 @@ use crate::credentials::{
 };
 use crate::providers::DirChild;
 use crate::timeparse::parse_rfc2822_to_epoch_ms;
+use crate::listing_cache::{CachedChild, ListingCache};
 use crate::{matches_ignore, temp_path_for, BufferPool, ScanCounter};
+use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
@@ -287,32 +289,31 @@ impl NextcloudClient {
         ignores: &[String],
         scan: Option<&ScanCounter>,
     ) -> Result<Vec<NextcloudEntry>, String> {
-        let mut results = Vec::new();
-        let mut queue = VecDeque::new();
-        queue.push_back(String::new());
+        walk_listing(self, ignores, scan, "", None).await
+    }
 
-        let dav_prefix = self.dav_root_path();
-
-        while let Some(dir_rel) = queue.pop_front() {
-            let entries = self.propfind_dir(&dir_rel, &dav_prefix).await?;
-            for entry in entries {
-                if entry.rel_path.is_empty() || entry.rel_path == dir_rel {
-                    continue;
-                }
-                if matches_ignore(&entry.rel_path, ignores) {
-                    continue;
-                }
-                if entry.is_dir {
-                    queue.push_back(entry.rel_path);
-                } else {
-                    if let Some(counter) = scan {
-                        counter.add_file(entry.size);
-                    }
-                    results.push(entry);
-                }
-            }
+    /// List the tree and reuse the saved children of each folder that did not
+    /// change, so a repeat run sends only a few requests.
+    pub async fn list_remote_cached(
+        &self,
+        ignores: &[String],
+        scan: Option<&ScanCounter>,
+        cache: &ListingCache,
+    ) -> Result<Vec<NextcloudEntry>, String> {
+        let key = self.listing_cache_key();
+        let files = walk_listing(self, ignores, scan, &key, Some(cache)).await?;
+        if let Err(e) = cache.prune_old() {
+            tracing::debug!("listing cache cleanup failed: {e}");
         }
-        Ok(results)
+        Ok(files)
+    }
+
+    /// The cache key of this endpoint: provider, DAV root and remote folder.
+    fn listing_cache_key(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.provider_label, self.dav_root_url, self.remote_root
+        )
     }
 
     async fn propfind_dir(
@@ -892,6 +893,108 @@ fn href_to_rel_path(raw_href: &str, dav_prefix: &str) -> Option<String> {
     Some(rel)
 }
 
+/// Where the tree walk reads one folder from.
+#[async_trait]
+trait FolderSource {
+    /// The etag of the folder, and its children without the folder itself.
+    async fn fetch_dir(
+        &self,
+        rel_dir: &str,
+    ) -> Result<(Option<String>, Vec<NextcloudEntry>), String>;
+}
+
+#[async_trait]
+impl FolderSource for NextcloudClient {
+    async fn fetch_dir(
+        &self,
+        rel_dir: &str,
+    ) -> Result<(Option<String>, Vec<NextcloudEntry>), String> {
+        let dav_prefix = self.dav_root_path();
+        let mut entries = self.propfind_dir(rel_dir, &dav_prefix).await?;
+        let own_etag = entries
+            .iter()
+            .find(|e| e.rel_path == rel_dir)
+            .and_then(|e| e.etag.clone());
+        entries.retain(|e| !e.rel_path.is_empty() && e.rel_path != rel_dir);
+        Ok((own_etag, entries))
+    }
+}
+
+fn cached_child(entry: &NextcloudEntry) -> CachedChild {
+    CachedChild {
+        rel_path: entry.rel_path.clone(),
+        is_dir: entry.is_dir,
+        size: entry.size,
+        mtime_ms: entry.mtime_ms,
+        etag: entry.etag.clone(),
+    }
+}
+
+/// Walk the tree from the root. A folder is read only when its etag differs
+/// from the saved one; the other folders come from the saved listings.
+async fn walk_listing<S: FolderSource + Sync>(
+    source: &S,
+    ignores: &[String],
+    scan: Option<&ScanCounter>,
+    cache_key: &str,
+    cache: Option<&ListingCache>,
+) -> Result<Vec<NextcloudEntry>, String> {
+    let mut results = Vec::new();
+    let mut queue: VecDeque<(String, bool)> = VecDeque::new();
+    // The root is always read, so the top level is never taken from the cache.
+    queue.push_back((String::new(), false));
+
+    while let Some((dir_rel, reuse)) = queue.pop_front() {
+        let mut saved_children = None;
+        if reuse && let Some(cache) = cache {
+            saved_children = cache.folder(cache_key, &dir_rel).map(|saved| saved.children);
+        }
+        let children = match saved_children {
+            Some(children) => children,
+            None => {
+                let (etag, entries) = source.fetch_dir(&dir_rel).await?;
+                let children: Vec<CachedChild> = entries.iter().map(cached_child).collect();
+                if let (Some(cache), Some(etag)) = (cache, &etag)
+                    && let Err(e) = cache.store(cache_key, &dir_rel, etag, &children)
+                {
+                    tracing::debug!("listing cache save failed: {e}");
+                }
+                children
+            }
+        };
+
+        for child in children {
+            if child.rel_path.is_empty() || child.rel_path == dir_rel {
+                continue;
+            }
+            if matches_ignore(&child.rel_path, ignores) {
+                continue;
+            }
+            if child.is_dir {
+                let unchanged = match (cache, &child.etag) {
+                    (Some(cache), Some(etag)) => cache
+                        .folder(cache_key, &child.rel_path)
+                        .is_some_and(|saved| &saved.etag == etag),
+                    _ => false,
+                };
+                queue.push_back((child.rel_path, unchanged));
+            } else {
+                if let Some(counter) = scan {
+                    counter.add_file(child.size);
+                }
+                results.push(NextcloudEntry {
+                    rel_path: child.rel_path,
+                    is_dir: false,
+                    size: child.size,
+                    mtime_ms: child.mtime_ms,
+                    etag: child.etag,
+                });
+            }
+        }
+    }
+    Ok(results)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1041,5 +1144,214 @@ mod tests {
             href_to_rel_path("/shares/TeamDocs/sub/file.txt", "/shares/TeamDocs").as_deref(),
             Some("sub/file.txt")
         );
+    }
+}
+
+#[cfg(test)]
+mod listing_walk_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// A tree that counts requests and adds a delay to each one.
+    struct FakeTree {
+        folders: HashMap<String, (String, Vec<NextcloudEntry>)>,
+        requests: AtomicUsize,
+        delay_ms: u64,
+        version: AtomicUsize,
+    }
+
+    fn join(parent: &str, name: &str) -> String {
+        if parent.is_empty() {
+            name.to_string()
+        } else {
+            format!("{parent}/{name}")
+        }
+    }
+
+    fn split(rel: &str) -> (String, String) {
+        match rel.rsplit_once('/') {
+            Some((parent, name)) => (parent.to_string(), name.to_string()),
+            None => (String::new(), rel.to_string()),
+        }
+    }
+
+    impl FakeTree {
+        fn new(delay_ms: u64) -> Self {
+            let mut folders = HashMap::new();
+            folders.insert(String::new(), ("etag-root".to_string(), Vec::new()));
+            Self {
+                folders,
+                requests: AtomicUsize::new(0),
+                delay_ms,
+                version: AtomicUsize::new(0),
+            }
+        }
+
+        fn children(&mut self, dir: &str) -> &mut Vec<NextcloudEntry> {
+            &mut self
+                .folders
+                .entry(dir.to_string())
+                .or_insert_with(|| (format!("etag-{dir}"), Vec::new()))
+                .1
+        }
+
+        fn add_dir(&mut self, parent: &str, name: &str) {
+            let rel = join(parent, name);
+            let etag = format!("etag-{rel}");
+            self.folders.insert(rel.clone(), (etag.clone(), Vec::new()));
+            self.children(parent).push(NextcloudEntry {
+                rel_path: rel,
+                is_dir: true,
+                size: 0,
+                mtime_ms: 0,
+                etag: Some(etag),
+            });
+        }
+
+        fn add_file(&mut self, dir: &str, name: &str, size: i64) {
+            let rel = join(dir, name);
+            self.children(dir).push(NextcloudEntry {
+                rel_path: rel.clone(),
+                is_dir: false,
+                size,
+                mtime_ms: 1_700_000_000_000,
+                etag: Some(format!("etag-{rel}")),
+            });
+        }
+
+        /// Mark a folder and each folder above it as changed, as Nextcloud does.
+        fn touch(&mut self, dir: &str) {
+            let mut cur = dir.to_string();
+            loop {
+                let version = self.version.fetch_add(1, Ordering::SeqCst);
+                let etag = format!("etag-{cur}-v{version}");
+                if let Some(row) = self.folders.get_mut(&cur) {
+                    row.0 = etag.clone();
+                }
+                let (parent, _) = split(&cur);
+                if let Some(row) = self.folders.get_mut(&parent) {
+                    for entry in row.1.iter_mut() {
+                        if entry.rel_path == cur {
+                            entry.etag = Some(etag.clone());
+                        }
+                    }
+                }
+                if parent.is_empty() {
+                    break;
+                }
+                cur = parent;
+            }
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl FolderSource for FakeTree {
+        async fn fetch_dir(
+            &self,
+            rel_dir: &str,
+        ) -> Result<(Option<String>, Vec<NextcloudEntry>), String> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            if self.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
+            self.folders
+                .get(rel_dir)
+                .map(|(etag, children)| (Some(etag.clone()), children.clone()))
+                .ok_or_else(|| format!("no folder {rel_dir:?}"))
+        }
+    }
+
+    fn temp_db(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "syncbear-walk-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("state.db")
+    }
+
+    #[tokio::test]
+    async fn second_scan_reads_only_changed_folders() {
+        const FOLDERS: usize = 300;
+        // 2 ms for each request stands for one trip to the server.
+        let mut tree = FakeTree::new(2);
+        for i in 0..FOLDERS {
+            let name = format!("d{i}");
+            tree.add_dir("", &name);
+            tree.add_file(&name, "a.txt", 10);
+            tree.add_file(&name, "b.txt", 20);
+        }
+        let db = temp_db("second");
+        let key = "endpoint";
+
+        let cache = ListingCache::open(&db, 1_000).unwrap();
+        let start = Instant::now();
+        let first = walk_listing(&tree, &[], None, key, Some(&cache)).await.unwrap();
+        let first_time = start.elapsed();
+        let first_requests = tree.requests();
+        drop(cache);
+
+        // A new run, with a new cache handle on the same database.
+        let cache = ListingCache::open(&db, 1_020).unwrap();
+        let start = Instant::now();
+        let second = walk_listing(&tree, &[], None, key, Some(&cache)).await.unwrap();
+        let second_time = start.elapsed();
+        let second_requests = tree.requests() - first_requests;
+
+        println!(
+            "first scan: {first_requests} requests in {first_time:?}; \
+             second scan: {second_requests} requests in {second_time:?}"
+        );
+        assert_eq!(first.len(), FOLDERS * 2);
+        assert_eq!(second, first);
+        assert_eq!(first_requests, FOLDERS + 1);
+        assert_eq!(second_requests, 1, "only the root must be read");
+
+        // One folder changes: it and the root must be read again.
+        tree.touch("d7");
+        tree.add_file("d7", "c.txt", 30);
+        let start = Instant::now();
+        let third = walk_listing(&tree, &[], None, key, Some(&cache)).await.unwrap();
+        let third_requests = tree.requests() - first_requests - second_requests;
+        println!(
+            "scan with one changed folder: {third_requests} requests in {:?}",
+            start.elapsed()
+        );
+        assert_eq!(third_requests, 2);
+        assert_eq!(third.len(), FOLDERS * 2 + 1);
+
+        // Without a cache the same tree gives the same result.
+        let plain = walk_listing(&tree, &[], None, "", None).await.unwrap();
+        assert_eq!(plain, third);
+    }
+
+    #[test]
+    fn a_folder_without_an_etag_is_read_again() {
+        let mut tree = FakeTree::new(0);
+        tree.add_dir("", "d0");
+        // No etag on the child folder entry: the cache cannot prove it is the same.
+        if let Some((_, children)) = tree.folders.get_mut("") {
+            children[0].etag = None;
+        }
+        let db = temp_db("no-etag");
+        let cache = ListingCache::open(&db, 1_000).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            walk_listing(&tree, &[], None, "ep", Some(&cache)).await.unwrap();
+            let before = tree.requests();
+            walk_listing(&tree, &[], None, "ep", Some(&cache)).await.unwrap();
+            // Root and the folder without an etag.
+            assert_eq!(tree.requests() - before, 2);
+        });
     }
 }
