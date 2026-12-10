@@ -15,7 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Intel macOS on purpose: GitHub's macOS arm64 pool often gives no
+        # machine and cancels the job after 15 minutes (actions/runner-images#15291).
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
 
     steps:
