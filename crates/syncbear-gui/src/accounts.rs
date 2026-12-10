@@ -282,11 +282,13 @@ mod tests {
 
     #[test]
     fn one_row_for_an_account_shared_by_two_pairs() {
-        let mut cfg = AppConfig::default();
-        cfg.pairs = vec![
-            pair("a", local(), nc("https://cloud.example.com/", "aureus")),
-            pair("b", local(), nc("https://cloud.example.com", "aureus")),
-        ];
+        let cfg = AppConfig {
+            pairs: vec![
+                pair("a", local(), nc("https://cloud.example.com/", "aureus")),
+                pair("b", local(), nc("https://cloud.example.com", "aureus")),
+            ],
+            ..AppConfig::default()
+        };
         let rows = collect(&cfg);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].pairs, 2);
@@ -296,27 +298,29 @@ mod tests {
 
     #[test]
     fn separate_accounts_stay_separate_and_sort() {
-        let mut cfg = AppConfig::default();
-        cfg.pairs = vec![
-            pair(
-                "a",
-                Endpoint::Dropbox {
-                    root_path: "/Docs".into(),
-                    account_label: Some("work".into()),
-                },
-                local(),
-            ),
-            pair("b", local(), nc("https://cloud.example.com", "aureus")),
-            pair(
-                "c",
-                local(),
-                Endpoint::GoogleDrive {
-                    folder_id: None,
-                    remote_path: "/Docs".into(),
-                    account_label: None,
-                },
-            ),
-        ];
+        let cfg = AppConfig {
+            pairs: vec![
+                pair(
+                    "a",
+                    Endpoint::Dropbox {
+                        root_path: "/Docs".into(),
+                        account_label: Some("work".into()),
+                    },
+                    local(),
+                ),
+                pair("b", local(), nc("https://cloud.example.com", "aureus")),
+                pair(
+                    "c",
+                    local(),
+                    Endpoint::GoogleDrive {
+                        folder_id: None,
+                        remote_path: "/Docs".into(),
+                        account_label: None,
+                    },
+                ),
+            ],
+            ..AppConfig::default()
+        };
         let rows = collect(&cfg);
         let kinds: Vec<_> = rows.iter().map(|r| r.kind).collect();
         assert_eq!(
@@ -333,16 +337,18 @@ mod tests {
 
     #[test]
     fn webdav_without_a_user_needs_no_secret() {
-        let mut cfg = AppConfig::default();
-        cfg.pairs = vec![pair(
-            "a",
-            Endpoint::WebDav {
-                url: "https://dav.example.com".into(),
-                remote_path: "/Docs".into(),
-                username: String::new(),
-            },
-            local(),
-        )];
+        let cfg = AppConfig {
+            pairs: vec![pair(
+                "a",
+                Endpoint::WebDav {
+                    url: "https://dav.example.com".into(),
+                    remote_path: "/Docs".into(),
+                    username: String::new(),
+                },
+                local(),
+            )],
+            ..AppConfig::default()
+        };
         let mut rows = collect(&cfg);
         refresh_secret(&mut rows[0]);
         assert_eq!(rows[0].secret, SecretState::NotNeeded);
@@ -352,12 +358,14 @@ mod tests {
 
     #[test]
     fn account_keys_match_the_same_account_only() {
-        let mut cfg = AppConfig::default();
-        cfg.pairs = vec![
-            pair("a", local(), nc("https://cloud.example.com/", "aureus")),
-            pair("b", local(), nc("https://cloud.example.com", "aureus")),
-            pair("c", local(), nc("https://cloud.example.com", "other")),
-        ];
+        let cfg = AppConfig {
+            pairs: vec![
+                pair("a", local(), nc("https://cloud.example.com/", "aureus")),
+                pair("b", local(), nc("https://cloud.example.com", "aureus")),
+                pair("c", local(), nc("https://cloud.example.com", "other")),
+            ],
+            ..AppConfig::default()
+        };
         let rows = collect(&cfg);
         assert_eq!(rows.len(), 2);
         assert_eq!(key(&rows[0]), key(&rows[0]));

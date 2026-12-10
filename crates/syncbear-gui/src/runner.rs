@@ -562,9 +562,7 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                     }
                                     // A stopped pair never sends its done message,
                                     // so settle the Sync All counter here too.
-                                    if sync_all_left > 0 {
-                                        sync_all_left -= 1;
-                                    }
+                                    sync_all_left = sync_all_left.saturating_sub(1);
                                     status_tx.send_modify(|s| {
                                         s.active_progress.remove(&pair_id);
                                         s.pair_rates.remove(&pair_id);
@@ -1685,25 +1683,29 @@ mod launch_tests {
 
     #[test]
     fn all_mode_starts_every_enabled_pair() {
-        let mut cfg = AppConfig::default();
-        cfg.pairs = vec![
-            pair("a", true, true),
-            pair("b", true, false),
-            pair("off", false, true),
-        ];
-        cfg.launch_sync = LaunchSyncMode::All;
+        let cfg = AppConfig {
+            pairs: vec![
+                pair("a", true, true),
+                pair("b", true, false),
+                pair("off", false, true),
+            ],
+            launch_sync: LaunchSyncMode::All,
+            ..AppConfig::default()
+        };
         assert_eq!(launch_pair_ids(&cfg), vec!["a".to_string(), "b".to_string()]);
     }
 
     #[test]
     fn selected_mode_starts_only_the_picked_pairs() {
-        let mut cfg = AppConfig::default();
-        cfg.pairs = vec![
-            pair("a", true, true),
-            pair("b", true, false),
-            pair("off", false, true),
-        ];
-        cfg.launch_sync = LaunchSyncMode::Selected;
+        let cfg = AppConfig {
+            pairs: vec![
+                pair("a", true, true),
+                pair("b", true, false),
+                pair("off", false, true),
+            ],
+            launch_sync: LaunchSyncMode::Selected,
+            ..AppConfig::default()
+        };
         // Only the picked pair starts: "b" is not picked, "off" is disabled.
         assert_eq!(launch_pair_ids(&cfg), vec!["a".to_string()]);
     }

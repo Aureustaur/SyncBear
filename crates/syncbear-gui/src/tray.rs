@@ -195,7 +195,8 @@ mod tests {
             assert_eq!((icon.width, icon.height), (64, 64), "{name} size");
             assert_eq!(icon.data.len(), 64 * 64 * 4, "{name} buffer");
             // ARGB32 big-endian: alpha is the first byte of each pixel.
-            assert!(icon.data.chunks_exact(4).any(|px| px[0] == 255), "{name} alpha");
+            let (pixels, _) = icon.data.as_chunks::<4>();
+            assert!(pixels.iter().any(|px| px[0] == 255), "{name} alpha");
         }
     }
 }

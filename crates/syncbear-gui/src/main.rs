@@ -1137,10 +1137,10 @@ impl SyncBearGui {
                             sign_in_idx = Some(idx);
                         }
                     }
-                    if matches!(secret, Some(accounts::SecretState::Stored)) {
-                        if ui.button("Forget stored secret").clicked() {
-                            forget_idx = Some(idx);
-                        }
+                    if matches!(secret, Some(accounts::SecretState::Stored))
+                        && ui.button("Forget stored secret").clicked()
+                    {
+                        forget_idx = Some(idx);
                     }
                 });
             }
@@ -1154,43 +1154,38 @@ impl SyncBearGui {
                 );
             }
 
-            if let Some(idx) = sign_in_idx {
-                if let Some(row) = rows.get(idx) {
-                    match row.kind {
-                        accounts::AccountKind::Nextcloud => {
-                            let _ = self.runner.cmd_tx.send(RunnerCommand::NextcloudLoginV2 {
-                                base_url: row.base_url.clone(),
-                            });
-                            self.status_msg =
-                                format!("Waiting for the browser sign-in for {}.", row.detail);
-                        }
-                        accounts::AccountKind::GoogleDrive => {
-                            // The runner reads the OAuth client from the keyring.
-                            let _ = self.runner.cmd_tx.send(
-                                RunnerCommand::GoogleDriveSignInStored {
-                                    account_label: row.label.clone(),
-                                },
-                            );
-                            self.status_msg = format!(
-                                "Waiting for the Google sign-in for {}.",
-                                row.detail
-                            );
-                        }
-                        _ => {}
+            if let Some(row) = sign_in_idx.and_then(|idx| rows.get(idx)) {
+                match row.kind {
+                    accounts::AccountKind::Nextcloud => {
+                        let _ = self.runner.cmd_tx.send(RunnerCommand::NextcloudLoginV2 {
+                            base_url: row.base_url.clone(),
+                        });
+                        self.status_msg =
+                            format!("Waiting for the browser sign-in for {}.", row.detail);
                     }
+                    accounts::AccountKind::GoogleDrive => {
+                        // The runner reads the OAuth client from the keyring.
+                        let _ = self
+                            .runner
+                            .cmd_tx
+                            .send(RunnerCommand::GoogleDriveSignInStored {
+                                account_label: row.label.clone(),
+                            });
+                        self.status_msg =
+                            format!("Waiting for the Google sign-in for {}.", row.detail);
+                    }
+                    _ => {}
                 }
             }
 
-            if let Some(idx) = forget_idx {
-                if let Some(row) = rows.get(idx) {
-                    let _ = self
-                        .runner
-                        .cmd_tx
-                        .send(RunnerCommand::ForgetAccountSecret {
-                            account: row.clone(),
-                        });
-                    self.status_msg = format!("Removing the stored secret for {}…", row.detail);
-                }
+            if let Some(row) = forget_idx.and_then(|idx| rows.get(idx)) {
+                let _ = self
+                    .runner
+                    .cmd_tx
+                    .send(RunnerCommand::ForgetAccountSecret {
+                        account: row.clone(),
+                    });
+                self.status_msg = format!("Removing the stored secret for {}…", row.detail);
             }
         });
     }
@@ -3357,11 +3352,12 @@ fn main() -> eframe::Result {
 mod launch_tests {
     use super::*;
     use crate::runner::{spawn_runner, RunnerSnapshot};
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     fn local_pair(
         id: &str,
-        dir: &PathBuf,
+        dir: &Path,
         poll_interval_secs: u64,
         start_on_launch: bool,
     ) -> SyncPair {
@@ -3411,14 +3407,16 @@ mod launch_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let mut cfg = AppConfig::default();
-        cfg.db_path = dir.join("state.db");
-        // Long interval: only the launch start can run a pair in this test.
-        cfg.pairs = vec![
-            local_pair("picked", &dir, 3600, true),
-            local_pair("other", &dir, 3600, false),
-        ];
-        cfg.launch_sync = LaunchSyncMode::Selected;
+        let cfg = AppConfig {
+            db_path: dir.join("state.db"),
+            // Long interval: only the launch start can run a pair in this test.
+            pairs: vec![
+                local_pair("picked", &dir, 3600, true),
+                local_pair("other", &dir, 3600, false),
+            ],
+            launch_sync: LaunchSyncMode::Selected,
+            ..AppConfig::default()
+        };
         for pair in &cfg.pairs {
             if let Endpoint::Local { path } = &pair.source {
                 std::fs::create_dir_all(path).unwrap();
@@ -3497,22 +3495,24 @@ mod cancel_tests {
         // 2 MiB at 64 KiB/s needs about 32 seconds, so a stop has time to work.
         std::fs::write(src.join("big.bin"), vec![7u8; 2 * 1024 * 1024]).unwrap();
 
-        let mut cfg = AppConfig::default();
-        cfg.db_path = dir.join("state.db");
+        let mut cfg = AppConfig {
+            db_path: dir.join("state.db"),
+            pairs: vec![SyncPair {
+                id: "cancel-me".into(),
+                name: "Cancel me".into(),
+                enabled: true,
+                direction: SyncDirection::UploadOnly,
+                source: Endpoint::Local { path: src.clone() },
+                target: Endpoint::Local { path: dst.clone() },
+                db_path_override: None,
+                ignore_patterns: Vec::new(),
+                excluded_paths: Vec::new(),
+                poll_interval_secs: 3600,
+                start_on_launch: true,
+            }],
+            ..AppConfig::default()
+        };
         cfg.ram_budget.max_bandwidth_kbps = 64;
-        cfg.pairs = vec![SyncPair {
-            id: "cancel-me".into(),
-            name: "Cancel me".into(),
-            enabled: true,
-            direction: SyncDirection::UploadOnly,
-            source: Endpoint::Local { path: src.clone() },
-            target: Endpoint::Local { path: dst.clone() },
-            db_path_override: None,
-            ignore_patterns: Vec::new(),
-            excluded_paths: Vec::new(),
-            poll_interval_secs: 3600,
-            start_on_launch: true,
-        }];
 
         let handle = spawn_runner(cfg, egui::Context::default());
         let mut rx = handle.status_rx.clone();
@@ -3545,7 +3545,7 @@ mod cancel_tests {
             "the pair did not report a stop"
         );
         assert!(
-            rx.borrow().active_progress.get("cancel-me").is_none(),
+            !rx.borrow().active_progress.contains_key("cancel-me"),
             "progress stayed on screen after the stop"
         );
 

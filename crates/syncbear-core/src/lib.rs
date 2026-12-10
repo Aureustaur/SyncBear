@@ -784,7 +784,7 @@ pub fn file_state_status(
     let mut stmt = conn
         .prepare("SELECT status FROM file_states WHERE pair_id = ?1 AND rel_path = ?2")?;
     let mut rows = stmt.query(params![pair_id, rel_path])?;
-    Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
+    rows.next()?.map(|row| row.get(0)).transpose()
 }
 
 /// The state of a whole folder: `pending` if any file under it is not synced.
