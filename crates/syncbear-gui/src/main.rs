@@ -1,3 +1,4 @@
+mod accounts;
 mod assets;
 mod dialogs;
 mod notify;
@@ -12,7 +13,9 @@ use dialogs::{
 };
 
 use eframe::egui;
-use runner::{spawn_runner, PairRunState, RunnerCommand, RunnerHandle, RunnerSnapshot};
+use runner::{
+    spawn_runner, PairRunState, PairRuntimeStatus, RunnerCommand, RunnerHandle, RunnerSnapshot,
+};
 use selective::{
     format_bytes, has_excluded_descendant, is_node_checked, toggle_node_selection, ItemPresence,
 };
@@ -24,7 +27,7 @@ use std::sync::mpsc::{self, Receiver};
 use syncbear_core::{install_autostart_service, is_autostart_installed, remove_autostart_service};
 use syncbear_core::{
     credentials, expand_tilde, is_path_excluded, open_state_db, AppConfig, ConflictResolution,
-    DeletePolicy, Endpoint, SyncDirection, SyncPair, ThemeMode,
+    DeletePolicy, Endpoint, SyncDirection, SyncPair, SyncProgress, ThemeMode,
 };
 use theme::{apply_theme, probe_system_theme, AppliedTheme, SystemThemeSnapshot};
 use tray::{spawn_tray, TrayController, TrayEvent, TrayStatus};
@@ -103,6 +106,10 @@ struct SyncBearGui {
     sys_theme: SystemThemeSnapshot,
     applied_theme: AppliedTheme,
     last_theme_mode: ThemeMode,
+    /// Remote accounts for the Settings page, rebuilt when the config changes.
+    accounts: Vec<accounts::AccountRow>,
+    accounts_cfg_rev: u64,
+    cfg_rev: u64,
 }
 
 impl SyncBearGui {
@@ -199,6 +206,9 @@ impl SyncBearGui {
             logo_texture,
             sys_theme,
             applied_theme,
+            accounts: Vec::new(),
+            accounts_cfg_rev: u64::MAX,
+            cfg_rev: 0,
         }
     }
 
@@ -578,6 +588,7 @@ impl SyncBearGui {
     }
 
     fn save_config(&mut self) {
+        self.cfg_rev = self.cfg_rev.wrapping_add(1);
         let _ = open_state_db(&self.cfg.db_path);
         match self.cfg.save(&self.cfg_path) {
             Ok(()) => {
@@ -701,6 +712,7 @@ impl SyncBearGui {
         ui.add_space(6.0);
 
         let mut pair_to_sync: Option<String> = None;
+        let mut pair_to_cancel: Option<String> = None;
         let mut pair_to_preview: Option<String> = None;
         let mut pair_to_toggle: Option<usize> = None;
         let mut pair_to_edit: Option<usize> = None;
@@ -740,6 +752,7 @@ impl SyncBearGui {
                         PairRunState::Syncing => ("Syncing", self.applied_theme.warning),
                         PairRunState::Synced => ("Synced", self.applied_theme.success),
                         PairRunState::Paused => ("Paused", self.applied_theme.warning),
+                        PairRunState::Cancelled => ("Stopped", self.applied_theme.muted_text),
                         PairRunState::Error => ("Error", self.applied_theme.danger),
                     }
                 };
@@ -796,27 +809,31 @@ impl SyncBearGui {
                         .monospace()
                         .small(),
                     );
+                    // Every pair shows a bar, so the card says what happened even
+                    // when nothing is running right now.
+                    let feedback = pair_feedback(
+                        rt_status.state,
+                        snapshot.active_progress.get(&p.id),
+                        &rt_status,
+                        snapshot.pair_rates.get(&p.id).copied(),
+                    );
+                    let tone = match feedback.tone {
+                        BarTone::Success => self.applied_theme.success,
+                        BarTone::Warning => self.applied_theme.warning,
+                        BarTone::Danger => self.applied_theme.danger,
+                        BarTone::Muted => self.applied_theme.muted_text,
+                    };
                     ui.label(
-                        egui::RichText::new(&rt_status.last_message)
+                        egui::RichText::new(&feedback.text)
                             .small()
                             .color(self.applied_theme.muted_text),
                     );
-
-                    if let Some(prog) = snapshot.active_progress.get(&p.id) {
-                        let frac = if prog.bytes_total > 0 {
-                            (prog.bytes_done as f32 / prog.bytes_total as f32).clamp(0.0, 1.0)
-                        } else if prog.files_total > 0 {
-                            (prog.files_done as f32 / prog.files_total as f32).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        ui.add(
-                            egui::ProgressBar::new(frac).text(format!(
-                                "{}/{} files • {}",
-                                prog.files_done, prog.files_total, prog.current_file
-                            )),
-                        );
-                    }
+                    ui.add(
+                        egui::ProgressBar::new(feedback.frac)
+                            .fill(tone)
+                            .animate(feedback.animating)
+                            .desired_height(8.0),
+                    );
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -828,6 +845,11 @@ impl SyncBearGui {
                             .clicked()
                         {
                             pair_to_sync = Some(p.id.clone());
+                        }
+                        if rt_status.state == PairRunState::Syncing
+                            && ui.button("Stop").clicked()
+                        {
+                            pair_to_cancel = Some(p.id.clone());
                         }
                         if ui.button("Preview").clicked() {
                             pair_to_preview = Some(p.id.clone());
@@ -858,6 +880,9 @@ impl SyncBearGui {
         if let Some(id) = pair_to_sync {
             let _ = self.runner.cmd_tx.send(RunnerCommand::SyncPair(id));
         }
+        if let Some(id) = pair_to_cancel {
+            let _ = self.runner.cmd_tx.send(RunnerCommand::CancelPair(id));
+        }
         if let Some(id) = pair_to_preview {
             self.show_preview_window = true;
             let _ = self.runner.cmd_tx.send(RunnerCommand::PreviewPair(id));
@@ -880,14 +905,19 @@ impl SyncBearGui {
         }
     }
 
-    fn draw_settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn draw_settings_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        snapshot: &RunnerSnapshot,
+    ) {
         ui.heading("Engine & System Settings");
         ui.add_space(6.0);
 
         // Scroll so every card (including Desktop Integration) stays reachable on small windows.
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| self.draw_settings_cards(ui, ctx));
+            .show(ui, |ui| self.draw_settings_cards(ui, ctx, snapshot));
     }
 
     fn draw_theme_selector(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -915,7 +945,191 @@ impl SyncBearGui {
         }
     }
 
-    fn draw_settings_cards(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    /// Rebuild the account rows only when the pair settings changed.
+    fn ensure_accounts_loaded(&mut self) {
+        if self.accounts_cfg_rev != self.cfg_rev {
+            self.reload_accounts();
+        }
+    }
+
+    /// Rebuild the account list, then ask the runner to read the keyring.
+    /// The Secret Service can block, so no secret check runs on the UI thread.
+    fn reload_accounts(&mut self) {
+        self.accounts = accounts::collect(&self.cfg);
+        self.accounts_cfg_rev = self.cfg_rev;
+        let _ = self.runner.cmd_tx.send(RunnerCommand::CheckAccountSecrets {
+            accounts: self.accounts.clone(),
+        });
+    }
+
+    fn draw_accounts_card(&mut self, ui: &mut egui::Ui, snapshot: &RunnerSnapshot) {
+        self.ensure_accounts_loaded();
+        let card = egui::Frame::new()
+            .fill(self.applied_theme.card_bg)
+            .stroke(self.applied_theme.card_stroke)
+            .corner_radius(8)
+            .inner_margin(egui::Margin::same(14));
+
+        card.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Accounts");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let refresh = ui.add_enabled(
+                        !snapshot.accounts_checking,
+                        egui::Button::new(if snapshot.accounts_checking {
+                            "Checking…"
+                        } else {
+                            "Refresh"
+                        }),
+                    );
+                    if refresh.clicked() {
+                        self.reload_accounts();
+                    }
+                });
+            });
+            ui.label(
+                egui::RichText::new(
+                    "Remote sign-ins that your sync pairs use. Secrets stay in the system keyring.",
+                )
+                .small()
+                .color(self.applied_theme.muted_text),
+            );
+            ui.add_space(6.0);
+
+            let rows = self.accounts.clone();
+            if rows.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "No remote accounts yet. Add a pair with Nextcloud, WebDAV, Google Drive or Dropbox.",
+                    )
+                    .small()
+                    .color(self.applied_theme.muted_text),
+                );
+                return;
+            }
+
+            let mut sign_in_idx: Option<usize> = None;
+            let mut forget_idx: Option<usize> = None;
+
+            for (idx, row) in rows.iter().enumerate() {
+                if idx > 0 {
+                    ui.separator();
+                }
+                // The keyring is read on the runner thread, so a slow or
+                // locked Secret Service never blocks a frame.
+                let secret = snapshot.account_secrets.get(&accounts::key(row));
+                ui.horizontal(|ui| {
+                    ui.strong(row.kind.name());
+                    ui.label(egui::RichText::new(&row.detail).monospace().small());
+                    let (state_text, state_color) = match secret {
+                        None => (
+                            "checking the keyring…".to_string(),
+                            self.applied_theme.muted_text,
+                        ),
+                        Some(accounts::SecretState::Stored) => (
+                            format!("{} stored", row.kind.secret_name()),
+                            self.applied_theme.success,
+                        ),
+                        Some(accounts::SecretState::Missing) => (
+                            format!("no {} stored", row.kind.secret_name()),
+                            self.applied_theme.danger,
+                        ),
+                        Some(accounts::SecretState::NotNeeded) => (
+                            "no secret needed".to_string(),
+                            self.applied_theme.muted_text,
+                        ),
+                    };
+                    ui.label(egui::RichText::new(state_text).small().color(state_color));
+                });
+                ui.horizontal(|ui| {
+                    let pair_count = if row.pairs == 1 {
+                        "Used by 1 pair".to_string()
+                    } else {
+                        format!("Used by {} pairs", row.pairs)
+                    };
+                    ui.label(
+                        egui::RichText::new(pair_count)
+                            .small()
+                            .color(self.applied_theme.muted_text),
+                    );
+                    if row.kind.browser_sign_in() {
+                        let label = if matches!(secret, Some(accounts::SecretState::Stored)) {
+                            "Sign in again"
+                        } else {
+                            "Sign in"
+                        };
+                        if ui.button(label).clicked() {
+                            sign_in_idx = Some(idx);
+                        }
+                    }
+                    if matches!(secret, Some(accounts::SecretState::Stored)) {
+                        if ui.button("Forget stored secret").clicked() {
+                            forget_idx = Some(idx);
+                        }
+                    }
+                });
+            }
+
+            if let Some(note) = &snapshot.account_note {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(note)
+                        .small()
+                        .color(self.applied_theme.muted_text),
+                );
+            }
+
+            if let Some(idx) = sign_in_idx {
+                if let Some(row) = rows.get(idx) {
+                    match row.kind {
+                        accounts::AccountKind::Nextcloud => {
+                            let _ = self.runner.cmd_tx.send(RunnerCommand::NextcloudLoginV2 {
+                                base_url: row.base_url.clone(),
+                            });
+                            self.status_msg =
+                                format!("Waiting for the browser sign-in for {}.", row.detail);
+                        }
+                        accounts::AccountKind::GoogleDrive => {
+                            // The runner reads the OAuth client from the keyring.
+                            let _ = self.runner.cmd_tx.send(
+                                RunnerCommand::GoogleDriveSignInStored {
+                                    account_label: row.label.clone(),
+                                },
+                            );
+                            self.status_msg = format!(
+                                "Waiting for the Google sign-in for {}.",
+                                row.detail
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if let Some(idx) = forget_idx {
+                if let Some(row) = rows.get(idx) {
+                    let _ = self
+                        .runner
+                        .cmd_tx
+                        .send(RunnerCommand::ForgetAccountSecret {
+                            account: row.clone(),
+                        });
+                    self.status_msg = format!("Removing the stored secret for {}…", row.detail);
+                }
+            }
+        });
+    }
+
+    fn draw_settings_cards(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        snapshot: &RunnerSnapshot,
+    ) {
+        self.draw_accounts_card(ui, snapshot);
+
+        ui.add_space(10.0);
+
         let card = egui::Frame::new()
             .fill(self.applied_theme.card_bg)
             .stroke(self.applied_theme.card_stroke)
@@ -2167,6 +2381,8 @@ impl eframe::App for SyncBearGui {
 
         if snapshot.auth_seq != self.last_auth_seq {
             self.last_auth_seq = snapshot.auth_seq;
+            // A finished sign-in may have written a new secret for an account.
+            self.reload_accounts();
             if let Some((server, user)) = &snapshot.nc_login_info {
                 self.nc_url = server.clone();
                 self.nc_user = user.clone();
@@ -2305,7 +2521,7 @@ impl eframe::App for SyncBearGui {
             .show(ui, |ui| match self.active_tab {
                 ActiveTab::Pairs => self.draw_pairs_tab(ui, &snapshot),
                 ActiveTab::Conflicts => self.draw_conflicts_tab(ui, &snapshot),
-                ActiveTab::Settings => self.draw_settings_tab(ui, &ctx),
+                ActiveTab::Settings => self.draw_settings_tab(ui, &ctx, &snapshot),
                 ActiveTab::Activity => self.draw_activity_tab(ui, &snapshot),
             });
 
@@ -2544,16 +2760,278 @@ fn prefer_x11_for_tray(use_xwayland: bool) {
     unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarTone {
+    Success,
+    Warning,
+    Danger,
+    Muted,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PairFeedback {
+    frac: f32,
+    tone: BarTone,
+    text: String,
+    /// True while the pair works but has no count to show yet.
+    animating: bool,
+}
+
+/// What the bar under one pair card says: live transfer data while syncing,
+/// and the result of the last run when the pair is idle.
+fn pair_feedback(
+    state: PairRunState,
+    prog: Option<&SyncProgress>,
+    status: &PairRuntimeStatus,
+    rate: Option<f64>,
+) -> PairFeedback {
+    match state {
+        PairRunState::Syncing => {
+            let Some(prog) = prog else {
+                return PairFeedback {
+                    frac: 0.0,
+                    tone: BarTone::Warning,
+                    text: "Scanning for changes…".into(),
+                    animating: true,
+                };
+            };
+            let frac = if prog.bytes_total > 0 {
+                prog.bytes_done as f32 / prog.bytes_total as f32
+            } else if prog.files_total > 0 {
+                prog.files_done as f32 / prog.files_total as f32
+            } else {
+                0.0
+            }
+            .clamp(0.0, 1.0);
+            let pct = (frac * 100.0).round() as u32;
+            let mut text = format!(
+                "{pct}% — {}/{} files",
+                prog.files_done, prog.files_total
+            );
+            if prog.bytes_total > 0 {
+                text.push_str(&format!(
+                    " • {} of {}",
+                    format_bytes(prog.bytes_done as i64),
+                    format_bytes(prog.bytes_total as i64)
+                ));
+            }
+            // Below half a KB/s the estimate is noise, so leave it out.
+            if let Some(rate) = rate.filter(|r| *r >= 512.0) {
+                text.push_str(&format!(" • {}/s", format_bytes(rate as i64)));
+                if prog.bytes_total > prog.bytes_done {
+                    let left = (prog.bytes_total - prog.bytes_done) as f64 / rate;
+                    text.push_str(&format!(" • {} left", format_eta(left)));
+                }
+            }
+            if !prog.current_file.is_empty() {
+                text.push_str(&format!(" — {}", prog.current_file));
+            }
+            PairFeedback {
+                frac,
+                tone: BarTone::Warning,
+                text,
+                animating: prog.bytes_total == 0 && prog.files_total == 0,
+            }
+        }
+        PairRunState::Synced => {
+            let text = match &status.last_run {
+                Some(run) if run.files > 0 => format!(
+                    "Up to date — {} files, {} — last run {}",
+                    run.files,
+                    format_bytes(run.bytes as i64),
+                    run.when
+                ),
+                Some(run) => format!("Up to date — nothing to transfer — last run {}", run.when),
+                None => "Up to date".to_string(),
+            };
+            PairFeedback {
+                frac: 1.0,
+                tone: BarTone::Success,
+                text,
+                animating: false,
+            }
+        }
+        PairRunState::Paused => PairFeedback {
+            frac: 0.0,
+            tone: BarTone::Warning,
+            text: if status.last_message.is_empty() {
+                "Paused".into()
+            } else {
+                status.last_message.clone()
+            },
+            animating: false,
+        },
+        PairRunState::Cancelled => PairFeedback {
+            frac: 0.0,
+            tone: BarTone::Muted,
+            text: if status.last_message.is_empty() {
+                "Stopped".into()
+            } else {
+                status.last_message.clone()
+            },
+            animating: false,
+        },
+        PairRunState::Error => PairFeedback {
+            frac: 0.0,
+            tone: BarTone::Danger,
+            text: if status.last_message.is_empty() {
+                "Last run failed".into()
+            } else {
+                status.last_message.clone()
+            },
+            animating: false,
+        },
+        PairRunState::Idle => PairFeedback {
+            frac: 0.0,
+            tone: BarTone::Muted,
+            text: "Not synced yet — press Sync Now".into(),
+            animating: false,
+        },
+    }
+}
+
+/// Turn a number of seconds into `12 s`, `3 min 5 s` or `1 h 12 min`.
+fn format_eta(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    if total < 60 {
+        format!("{total} s")
+    } else if total < 3600 {
+        let (minutes, seconds) = (total / 60, total % 60);
+        if seconds == 0 {
+            format!("{minutes} min")
+        } else {
+            format!("{minutes} min {seconds} s")
+        }
+    } else {
+        let (hours, minutes) = (total / 3600, (total % 3600) / 60);
+        if minutes == 0 {
+            format!("{hours} h")
+        } else {
+            format!("{hours} h {minutes} min")
+        }
+    }
+}
+
 #[cfg(test)]
 mod status_tests {
     use super::*;
-    use crate::runner::PairRuntimeStatus;
+    use crate::runner::{LastRun, PairRuntimeStatus};
 
     fn status(state: PairRunState) -> PairRuntimeStatus {
         PairRuntimeStatus {
             state,
             last_message: String::new(),
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn idle_pair_shows_an_empty_bar() {
+        let feedback = pair_feedback(PairRunState::Idle, None, &status(PairRunState::Idle), None);
+        assert_eq!(feedback.frac, 0.0);
+        assert_eq!(feedback.tone, BarTone::Muted);
+        assert!(feedback.text.contains("Not synced yet"));
+    }
+
+    #[test]
+    fn syncing_pair_shows_files_and_bytes() {
+        let prog = SyncProgress {
+            pair_id: "a".into(),
+            current_file: "Docs/report.pdf".into(),
+            files_done: 3,
+            files_total: 4,
+            bytes_done: 512 * 1024,
+            bytes_total: 1024 * 1024,
+        };
+        let feedback = pair_feedback(
+            PairRunState::Syncing,
+            Some(&prog),
+            &status(PairRunState::Syncing),
+            None,
+        );
+        assert!((feedback.frac - 0.5).abs() < f32::EPSILON);
+        assert_eq!(feedback.tone, BarTone::Warning);
+        assert!(feedback.text.contains("50% — 3/4 files"), "{}", feedback.text);
+        assert!(feedback.text.contains("512.0 KB of 1.0 MB"), "{}", feedback.text);
+        assert!(feedback.text.contains("Docs/report.pdf"));
+        assert!(!feedback.animating);
+    }
+
+    #[test]
+    fn syncing_pair_without_counts_animates() {
+        let feedback = pair_feedback(
+            PairRunState::Syncing,
+            None,
+            &status(PairRunState::Syncing),
+            None,
+        );
+        assert!(feedback.animating);
+        assert!(feedback.text.contains("Scanning"));
+    }
+
+    #[test]
+    fn synced_pair_shows_a_full_bar_and_the_last_run() {
+        let mut st = status(PairRunState::Synced);
+        st.last_run = Some(LastRun {
+            when: "2026-12-10 14:03".into(),
+            files: 2,
+            bytes: 2048,
+        });
+        let feedback = pair_feedback(PairRunState::Synced, None, &st, None);
+        assert_eq!(feedback.frac, 1.0);
+        assert_eq!(feedback.tone, BarTone::Success);
+        assert!(feedback.text.contains("2 files"));
+        assert!(feedback.text.contains("2026-12-10 14:03"));
+    }
+
+    #[test]
+    fn syncing_pair_shows_speed_and_time_left() {
+        let prog = SyncProgress {
+            pair_id: "a".into(),
+            current_file: "big.bin".into(),
+            files_done: 0,
+            files_total: 1,
+            bytes_done: 1_000_000,
+            bytes_total: 4_000_000,
+        };
+        let feedback = pair_feedback(
+            PairRunState::Syncing,
+            Some(&prog),
+            &status(PairRunState::Syncing),
+            Some(500_000.0),
+        );
+        assert!((feedback.frac - 0.25).abs() < f32::EPSILON);
+        // 500_000 B/s shows as 488.3 KB/s, and 3 MB left at that rate is 6 s.
+        assert!(feedback.text.contains("488.3 KB/s"), "{}", feedback.text);
+        assert!(feedback.text.contains("6 s left"), "{}", feedback.text);
+    }
+
+    #[test]
+    fn eta_text_stays_short() {
+        assert_eq!(format_eta(5.0), "5 s");
+        assert_eq!(format_eta(60.0), "1 min");
+        assert_eq!(format_eta(185.0), "3 min 5 s");
+        assert_eq!(format_eta(3720.0), "1 h 2 min");
+    }
+
+    #[test]
+    fn cancelled_pair_says_it_was_stopped() {
+        let mut st = status(PairRunState::Cancelled);
+        st.last_message = "Stopped. Press Sync Now to start again.".into();
+        let feedback = pair_feedback(PairRunState::Cancelled, None, &st, None);
+        assert_eq!(feedback.frac, 0.0);
+        assert_eq!(feedback.tone, BarTone::Muted);
+        assert!(feedback.text.contains("Stopped"));
+        assert!(!feedback.animating);
+    }
+
+    #[test]
+    fn error_pair_shows_the_message_in_red() {
+        let mut st = status(PairRunState::Error);
+        st.last_message = "No password in Secret Service".into();
+        let feedback = pair_feedback(PairRunState::Error, None, &st, None);
+        assert_eq!(feedback.tone, BarTone::Danger);
+        assert_eq!(feedback.text, "No password in Secret Service");
     }
 
     #[test]
@@ -2603,4 +3081,103 @@ fn main() -> eframe::Result {
         native_options,
         Box::new(|cc| Ok(Box::new(SyncBearGui::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+    use crate::runner::{spawn_runner, RunnerSnapshot};
+    use std::time::{Duration, Instant};
+
+    fn wait_until<F>(
+        rx: &mut tokio::sync::watch::Receiver<RunnerSnapshot>,
+        timeout: Duration,
+        pred: F,
+    ) -> bool
+    where
+        F: Fn(&RunnerSnapshot) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred(&rx.borrow()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        pred(&rx.borrow())
+    }
+
+    #[test]
+    fn stop_ends_a_slow_pair_before_it_finishes() {
+        let dir = std::env::temp_dir().join(format!("syncbear-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        // 2 MiB at 64 KiB/s needs about 32 seconds, so a stop has time to work.
+        std::fs::write(src.join("big.bin"), vec![7u8; 2 * 1024 * 1024]).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.db_path = dir.join("state.db");
+        cfg.ram_budget.max_bandwidth_kbps = 64;
+        cfg.pairs = vec![SyncPair {
+            id: "cancel-me".into(),
+            name: "Cancel me".into(),
+            enabled: true,
+            direction: SyncDirection::UploadOnly,
+            source: Endpoint::Local { path: src.clone() },
+            target: Endpoint::Local { path: dst.clone() },
+            db_path_override: None,
+            ignore_patterns: Vec::new(),
+            excluded_paths: Vec::new(),
+            poll_interval_secs: 3600,
+        }];
+
+        let handle = spawn_runner(cfg, egui::Context::default());
+        let mut rx = handle.status_rx.clone();
+        handle
+            .cmd_tx
+            .send(RunnerCommand::SyncPair("cancel-me".into()))
+            .unwrap();
+
+        assert!(
+            wait_until(&mut rx, Duration::from_secs(15), |s| {
+                s.pair_statuses
+                    .get("cancel-me")
+                    .is_some_and(|p| p.state == PairRunState::Syncing)
+            }),
+            "the pair never started"
+        );
+
+        std::thread::sleep(Duration::from_millis(500));
+        handle
+            .cmd_tx
+            .send(RunnerCommand::CancelPair("cancel-me".into()))
+            .unwrap();
+
+        assert!(
+            wait_until(&mut rx, Duration::from_secs(10), |s| {
+                s.pair_statuses
+                    .get("cancel-me")
+                    .is_some_and(|p| p.state == PairRunState::Cancelled)
+            }),
+            "the pair did not report a stop"
+        );
+        assert!(
+            rx.borrow().active_progress.get("cancel-me").is_none(),
+            "progress stayed on screen after the stop"
+        );
+
+        let copied = std::fs::metadata(dst.join("big.bin"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert!(
+            copied < 2 * 1024 * 1024,
+            "the transfer finished before the stop ({copied} bytes)"
+        );
+
+        let _ = handle.cmd_tx.send(RunnerCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

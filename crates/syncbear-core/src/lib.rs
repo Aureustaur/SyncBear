@@ -44,6 +44,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
@@ -121,6 +122,8 @@ pub struct BufferPool {
     chunk_size: usize,
     total_chunks: usize,
     limiter: Option<Arc<BandwidthLimiter>>,
+    /// Payload bytes moved through this pool, for live speed and progress.
+    live_bytes: Arc<AtomicU64>,
 }
 
 impl BufferPool {
@@ -141,10 +144,20 @@ impl BufferPool {
             chunk_size: budget.chunk_bytes(),
             total_chunks,
             limiter,
+            live_bytes: Arc::new(AtomicU64::new(0)),
         })
     }
 
+    /// Bytes moved through this pool so far. The GUI samples it to show speed
+    /// and the time left, because progress events only fire per finished file.
+    pub fn live_bytes(&self) -> u64 {
+        self.live_bytes.load(Ordering::Relaxed)
+    }
+
     pub async fn throttle_bytes(&self, bytes: usize) {
+        if bytes > 0 {
+            self.live_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
         let Some(lim) = &self.limiter else {
             return;
         };
@@ -1094,6 +1107,21 @@ mod tests {
             max_bandwidth_kbps: 0,
         };
         assert!(too_small.validate().is_err());
+    }
+
+    #[test]
+    fn test_buffer_pool_counts_live_bytes() {
+        let pool = BufferPool::from_budget(&RamBudget::default()).unwrap();
+        assert_eq!(pool.live_bytes(), 0);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            pool.throttle_bytes(4096).await;
+            pool.throttle_bytes(2048).await;
+        });
+        assert_eq!(pool.live_bytes(), 6144);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use keyring::Entry;
+use keyring::{Entry, Error as KeyringError};
 
 const SERVICE_NAME: &str = "syncbear";
 
@@ -187,4 +187,33 @@ pub fn get_webdav_password(url: &str, username: &str) -> Result<String, String> 
             "No WebDAV password found in Secret Service ({key}) or SYNCBEAR_WEBDAV_PASSWORD env var: {e}"
         )
     })
+}
+
+/// Remove one stored secret. A secret that is not there is not an error, so a
+/// second click on "Forget" still reports success.
+fn forget_key(key: &str) -> Result<(), String> {
+    let entry = Entry::new(SERVICE_NAME, key).map_err(|e| format!("keyring init error: {e}"))?;
+    match entry.delete_credential() {
+        Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+        Err(e) => Err(format!("keyring delete failed for {key}: {e}")),
+    }
+}
+
+pub fn forget_nextcloud_password(base_url: &str, username: &str) -> Result<(), String> {
+    forget_key(&nextcloud_account_key(base_url, username))
+}
+
+pub fn forget_webdav_password(url: &str, username: &str) -> Result<(), String> {
+    forget_key(&webdav_account_key(url, username))
+}
+
+/// Remove the Google Drive access token and the refresh token that goes with it.
+pub fn forget_gdrive_token(account_label: Option<&str>) -> Result<(), String> {
+    let key = gdrive_account_key(account_label);
+    forget_key(&key)?;
+    forget_key(&format!("{key}:refresh"))
+}
+
+pub fn forget_dropbox_token(account_label: Option<&str>) -> Result<(), String> {
+    forget_key(&dropbox_account_key(account_label))
 }

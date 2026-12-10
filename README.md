@@ -55,6 +55,7 @@ Cloud sync clients frequently consume hundreds of megabytes of RAM, pull in embe
   - **Dropbox** (streaming Dropbox API v2 `list_folder`, chunked upload sessions, download, and `delete_v2` when authenticated)
   - **NAS / SMB & Local** (mount verification via `/proc/mounts` on Linux so unmounted shares pause safely without deleting files)
 - **Real-Time & Headless Sync**: Debounced filesystem watcher (`notify`), configurable per-pair poll intervals, ignore pattern editor, dry-run preview modal (`--dry-run`), live per-pair progress bars, activity log, and headless `syncbear daemon` mode.
+- **Live Sync Feedback & Accounts**: every pair card shows a progress bar with the percent, files, bytes and current file while it syncs, and the result of the last run when it is idle. **Settings › Accounts** lists each remote sign-in that your pairs use, shows whether the system keyring holds its secret, and lets you sign in again or forget it. A running pair shows the speed and the time left on its bar, and **Stop**, so a long transfer can be cancelled from its card.
 - **Desktop & System Integration**: Native Linux (KDE Plasma / XDG Desktop Portal themes, Dolphin/XDG pickers, `ksni` StatusNotifierItem tray, D-Bus desktop notifications, `systemd --user` autostart), macOS, and Windows support.
 
 ---

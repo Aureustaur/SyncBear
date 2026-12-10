@@ -1,3 +1,4 @@
+use crate::accounts;
 use crate::notify::notify_async;
 use crate::selective::{merge_local_and_remote_children, MergedDirChild};
 use eframe::egui;
@@ -10,7 +11,7 @@ use syncbear_core::providers::nextcloud::{login_flow_v2_interactive, NextcloudCl
 use syncbear_core::providers::StorageDriver;
 use syncbear_core::timeparse::format_utc_compact;
 use syncbear_core::{
-    build_driver, cleanup_deselected_local_only, preview_sync_pair_async_with_guard,
+    build_driver, cleanup_deselected_local_only, credentials, preview_sync_pair_async_with_guard,
     resolve_conflict, run_sync_pair_async_with_options, scan_pair_conflicts, start_pair_watcher,
     AppConfig, BufferPool, ConflictRecord, ConflictResolution, DeletePolicy, DirChild, Endpoint,
     SyncPair, SyncPlanPreview, SyncProgress, SyncReport,
@@ -23,13 +24,25 @@ pub enum PairRunState {
     Syncing,
     Synced,
     Paused,
+    /// A run that the user stopped before it finished.
+    Cancelled,
     Error,
+}
+
+/// What the last finished run did, so a pair can show real feedback while idle.
+#[derive(Debug, Clone, Default)]
+pub struct LastRun {
+    /// UTC stamp, for example `2026-12-10 14:03`.
+    pub when: String,
+    pub files: usize,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct PairRuntimeStatus {
     pub state: PairRunState,
     pub last_message: String,
+    pub last_run: Option<LastRun>,
 }
 
 impl Default for PairRuntimeStatus {
@@ -37,6 +50,7 @@ impl Default for PairRuntimeStatus {
         Self {
             state: PairRunState::Idle,
             last_message: "Waiting for first sync".into(),
+            last_run: None,
         }
     }
 }
@@ -78,6 +92,8 @@ pub struct RunnerSnapshot {
     pub syncing_all: bool,
     pub pair_statuses: HashMap<String, PairRuntimeStatus>,
     pub active_progress: HashMap<String, SyncProgress>,
+    /// Live transfer speed in bytes per second, per running pair.
+    pub pair_rates: HashMap<String, f64>,
     pub activity_log: VecDeque<ActivityEntry>,
     pub last_global_msg: String,
     pub test_connection_result: Option<Result<String, String>>,
@@ -90,6 +106,11 @@ pub struct RunnerSnapshot {
     pub nc_login_info: Option<(String, String)>,
     pub conflicts: Vec<ConflictRecord>,
     pub preview: PreviewState,
+    /// Keyring answers per account key, filled on a worker thread.
+    pub account_secrets: HashMap<String, accounts::SecretState>,
+    pub accounts_checking: bool,
+    /// Result of the last account action, shown under the Accounts card.
+    pub account_note: Option<String>,
 }
 
 #[derive(Debug)]
@@ -140,6 +161,21 @@ pub enum RunnerCommand {
         client_secret: Option<String>,
         account_label: Option<String>,
     },
+    /// Ask the keyring about these accounts, on a worker thread.
+    CheckAccountSecrets {
+        accounts: Vec<accounts::AccountRow>,
+    },
+    /// Delete the stored secret for one account, on a worker thread.
+    ForgetAccountSecret {
+        account: accounts::AccountRow,
+    },
+    /// Google sign-in for a saved account: the runner reads the OAuth client
+    /// from the keyring, so the UI thread never touches it.
+    GoogleDriveSignInStored {
+        account_label: Option<String>,
+    },
+    /// Stop a running pair. The transfer stops at its next wait point.
+    CancelPair(String),
     Shutdown,
 }
 
@@ -184,9 +220,29 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                 const WATCH_ECHO_COOLDOWN: Duration = Duration::from_secs(4);
                 let mut last_run_by_pair: HashMap<String, Instant> = HashMap::new();
                 let mut last_finish_by_pair: HashMap<String, Instant> = HashMap::new();
+                let (done_tx, mut done_rx) = mpsc::unbounded_channel::<String>();
+                let mut running: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+                // Pairs still running from the last "Sync All" press.
+                let mut sync_all_left: usize = 0;
 
                 loop {
                     tokio::select! {
+                        maybe_done = done_rx.recv() => {
+                            if let Some(done_id) = maybe_done {
+                                running.remove(&done_id);
+                                last_finish_by_pair.insert(done_id, Instant::now());
+                                if sync_all_left > 0 {
+                                    sync_all_left -= 1;
+                                    if sync_all_left == 0 {
+                                        status_tx.send_modify(|s| {
+                                            s.syncing_all = false;
+                                            s.last_global_msg = "Sync cycle complete".into();
+                                        });
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            }
+                        }
                         _ = ticker.tick() => {
                             let paused = status_tx.borrow().global_paused;
                             if !paused {
@@ -206,8 +262,14 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                     .collect();
                                 for pair in due_pairs {
                                     last_run_by_pair.insert(pair.id.clone(), Instant::now());
-                                    execute_pair_with_status(&cfg_snap, &pair, &status_tx, &ctx).await;
-                                    last_finish_by_pair.insert(pair.id.clone(), Instant::now());
+                                    start_pair_sync(
+                                        cfg_snap.clone(),
+                                        pair,
+                                        &status_tx,
+                                        &ctx,
+                                        &done_tx,
+                                        &mut running,
+                                    );
                                 }
                             }
                         }
@@ -219,8 +281,14 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                     .is_some_and(|fin| Instant::now().duration_since(*fin) < WATCH_ECHO_COOLDOWN);
                                 if !paused && !recently_synced {
                                     last_run_by_pair.insert(pair_id.clone(), Instant::now());
-                                    run_single_pair_by_id(&cfg_clone, &pair_id, &status_tx, &ctx).await;
-                                    last_finish_by_pair.insert(pair_id, Instant::now());
+                                    start_pair_by_id(
+                                        &cfg_clone,
+                                        &pair_id,
+                                        &status_tx,
+                                        &ctx,
+                                        &done_tx,
+                                        &mut running,
+                                    );
                                 }
                             }
                         }
@@ -228,28 +296,114 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                             match cmd {
                                 Some(RunnerCommand::SyncAll) => {
                                     let now = Instant::now();
-                                    let enabled_ids: Vec<String> = {
-                                        let cfg_snap = cfg_clone.read().expect("cfg lock");
-                                        cfg_snap
-                                            .pairs
-                                            .iter()
-                                            .filter(|p| p.enabled)
-                                            .map(|p| p.id.clone())
-                                            .collect()
+                                    let (cfg_snap, pairs): (AppConfig, Vec<SyncPair>) = {
+                                        let snap = cfg_clone.read().expect("cfg lock");
+                                        (
+                                            snap.clone(),
+                                            snap.pairs
+                                                .iter()
+                                                .filter(|p| p.enabled)
+                                                .cloned()
+                                                .collect(),
+                                        )
                                     };
-                                    for id in &enabled_ids {
-                                        last_run_by_pair.insert(id.clone(), now);
-                                    }
-                                    run_all_pairs(&cfg_clone, &status_tx, &ctx).await;
-                                    let fin = Instant::now();
-                                    for id in enabled_ids {
-                                        last_finish_by_pair.insert(id, fin);
+                                    if pairs.is_empty() {
+                                        status_tx.send_modify(|s| {
+                                            s.last_global_msg =
+                                                "No enabled pairs to sync".into();
+                                        });
+                                        ctx.request_repaint();
+                                    } else {
+                                        status_tx.send_modify(|s| {
+                                            s.syncing_all = true;
+                                            s.last_global_msg =
+                                                format!("Syncing {} enabled pair(s)...", pairs.len());
+                                        });
+                                        ctx.request_repaint();
+                                        let mut started = 0;
+                                        for pair in pairs {
+                                            last_run_by_pair.insert(pair.id.clone(), now);
+                                            if start_pair_sync(
+                                                cfg_snap.clone(),
+                                                pair,
+                                                &status_tx,
+                                                &ctx,
+                                                &done_tx,
+                                                &mut running,
+                                            ) {
+                                                started += 1;
+                                            }
+                                        }
+                                        sync_all_left = started;
+                                        if started == 0 {
+                                            status_tx.send_modify(|s| {
+                                                s.syncing_all = false;
+                                                s.last_global_msg =
+                                                    "Every enabled pair is already running".into();
+                                            });
+                                            ctx.request_repaint();
+                                        }
                                     }
                                 }
                                 Some(RunnerCommand::SyncPair(pair_id)) => {
                                     last_run_by_pair.insert(pair_id.clone(), Instant::now());
-                                    run_single_pair_by_id(&cfg_clone, &pair_id, &status_tx, &ctx).await;
-                                    last_finish_by_pair.insert(pair_id, Instant::now());
+                                    start_pair_by_id(
+                                        &cfg_clone,
+                                        &pair_id,
+                                        &status_tx,
+                                        &ctx,
+                                        &done_tx,
+                                        &mut running,
+                                    );
+                                }
+                                Some(RunnerCommand::CancelPair(pair_id)) => {
+                                    let pair_name = cfg_clone
+                                        .read()
+                                        .expect("cfg lock")
+                                        .pairs
+                                        .iter()
+                                        .find(|p| p.id == pair_id)
+                                        .map(|p| p.name.clone())
+                                        .unwrap_or_else(|| pair_id.clone());
+                                    let stopped = running.remove(&pair_id);
+                                    let was_running = stopped.is_some();
+                                    if let Some(handle) = stopped {
+                                        handle.abort();
+                                    }
+                                    // A stopped pair never sends its done message,
+                                    // so settle the Sync All counter here too.
+                                    if sync_all_left > 0 {
+                                        sync_all_left -= 1;
+                                    }
+                                    status_tx.send_modify(|s| {
+                                        s.active_progress.remove(&pair_id);
+                                        s.pair_rates.remove(&pair_id);
+                                        if sync_all_left == 0 {
+                                            s.syncing_all = false;
+                                        }
+                                        let message = if was_running {
+                                            "Stopped. Press Sync Now to start again."
+                                        } else {
+                                            "Nothing to stop: the pair is not running."
+                                        };
+                                        push_activity(
+                                            &mut s.activity_log,
+                                            &pair_name,
+                                            PairRunState::Cancelled,
+                                            message.into(),
+                                        );
+                                        if was_running {
+                                            s.pair_statuses.insert(
+                                                pair_id,
+                                                PairRuntimeStatus {
+                                                    state: PairRunState::Cancelled,
+                                                    last_message: message.into(),
+                                                    ..Default::default()
+                                                },
+                                            );
+                                        }
+                                    });
+                                    ctx.request_repaint();
                                 }
                                 Some(RunnerCommand::PreviewPair(pair_id)) => {
                                     let (db_path, guard, pair_opt) = {
@@ -557,6 +711,47 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                     });
                                     ctx.request_repaint();
                                 }
+                                Some(RunnerCommand::CheckAccountSecrets { accounts: rows }) => {
+                                    status_tx.send_modify(|s| s.accounts_checking = true);
+                                    ctx.request_repaint();
+                                    let secrets = tokio::task::spawn_blocking(move || {
+                                        accounts::check_all(rows)
+                                    })
+                                    .await
+                                    .unwrap_or_default();
+                                    status_tx.send_modify(|s| {
+                                        s.account_secrets = secrets;
+                                        s.accounts_checking = false;
+                                    });
+                                    ctx.request_repaint();
+                                }
+                                Some(RunnerCommand::ForgetAccountSecret { account }) => {
+                                    let label = account.detail.clone();
+                                    let outcome = tokio::task::spawn_blocking(move || {
+                                        accounts::forget(&account)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("task error: {e}")));
+                                    let note = match outcome {
+                                        Ok(()) => {
+                                            format!("Removed the stored secret for {label}.")
+                                        }
+                                        Err(err) => format!("Could not remove the secret: {err}"),
+                                    };
+                                    let rows = accounts::collect(
+                                        &cfg_clone.read().expect("cfg lock"),
+                                    );
+                                    let secrets = tokio::task::spawn_blocking(move || {
+                                        accounts::check_all(rows)
+                                    })
+                                    .await
+                                    .unwrap_or_default();
+                                    status_tx.send_modify(|s| {
+                                        s.account_secrets = secrets;
+                                        s.account_note = Some(note);
+                                    });
+                                    ctx.request_repaint();
+                                }
                                 Some(RunnerCommand::GoogleDriveOAuth {
                                     client_id,
                                     client_secret,
@@ -581,6 +776,45 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                         s.auth_result = Some(res);
                                     });
                                     ctx.request_repaint();
+                                }
+                                Some(RunnerCommand::GoogleDriveSignInStored { account_label }) => {
+                                    let label = account_label.clone();
+                                    let client = tokio::task::spawn_blocking(move || {
+                                        credentials::get_gdrive_oauth_client(label.as_deref())
+                                    })
+                                    .await
+                                    .unwrap_or(None);
+                                    match client {
+                                        Some((client_id, client_secret)) => {
+                                            status_tx.send_modify(|s| {
+                                                s.auth_in_progress = true;
+                                                s.auth_result = None;
+                                            });
+                                            ctx.request_repaint();
+                                            let res = oauth2_loopback_sign_in(
+                                                &client_id,
+                                                client_secret.as_deref(),
+                                                account_label.as_deref(),
+                                                Duration::from_secs(180),
+                                            )
+                                            .await;
+                                            status_tx.send_modify(|s| {
+                                                s.auth_in_progress = false;
+                                                s.auth_seq += 1;
+                                                s.auth_result = Some(res);
+                                            });
+                                            ctx.request_repaint();
+                                        }
+                                        None => {
+                                            status_tx.send_modify(|s| {
+                                                s.account_note = Some(
+                                                    "Google Drive needs an OAuth client ID. Open the pair editor, add one, then sign in again."
+                                                        .into(),
+                                                );
+                                            });
+                                            ctx.request_repaint();
+                                        }
+                                    }
                                 }
                                 Some(RunnerCommand::ScanConflicts) => {
                                     refresh_conflicts(&cfg_clone, &status_tx, &ctx).await;
@@ -797,51 +1031,52 @@ async fn list_dir_children_with_override(
     }
 }
 
-async fn run_all_pairs(
-    shared_cfg: &Arc<RwLock<AppConfig>>,
+/// Start one pair in its own task, so the runner still answers commands while
+/// the transfer runs. That is what lets `CancelPair` stop a long sync.
+/// Returns false when that pair already runs.
+fn start_pair_sync(
+    cfg: AppConfig,
+    pair: SyncPair,
     status_tx: &watch::Sender<RunnerSnapshot>,
     ctx: &egui::Context,
-) {
-    let cfg_snapshot = shared_cfg.read().expect("cfg lock").clone();
-    let enabled_pairs: Vec<SyncPair> = cfg_snapshot
-        .pairs
-        .iter()
-        .filter(|p| p.enabled)
-        .cloned()
-        .collect();
-
-    if enabled_pairs.is_empty() {
-        return;
+    done_tx: &mpsc::UnboundedSender<String>,
+    running: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+) -> bool {
+    if running.contains_key(&pair.id) {
+        return false;
     }
-
-    status_tx.send_modify(|s| {
-        s.syncing_all = true;
-        s.last_global_msg = format!("Syncing {} enabled pair(s)...", enabled_pairs.len());
+    let id_for_map = pair.id.clone();
+    let id_for_task = pair.id.clone();
+    let status = status_tx.clone();
+    let ctx_task = ctx.clone();
+    let done = done_tx.clone();
+    let handle = tokio::spawn(async move {
+        execute_pair_with_status(&cfg, &pair, &status, &ctx_task).await;
+        let _ = done.send(id_for_task);
     });
-    ctx.request_repaint();
-
-    for pair in enabled_pairs {
-        execute_pair_with_status(&cfg_snapshot, &pair, status_tx, ctx).await;
-    }
-
-    status_tx.send_modify(|s| {
-        s.syncing_all = false;
-        s.last_global_msg = "Sync cycle complete".into();
-    });
-    ctx.request_repaint();
+    running.insert(id_for_map, handle);
+    true
 }
 
-async fn run_single_pair_by_id(
+fn start_pair_by_id(
     shared_cfg: &Arc<RwLock<AppConfig>>,
     pair_id: &str,
     status_tx: &watch::Sender<RunnerSnapshot>,
     ctx: &egui::Context,
-) {
-    let cfg_snapshot = shared_cfg.read().expect("cfg lock").clone();
-    let Some(pair) = cfg_snapshot.pairs.iter().find(|p| p.id == pair_id).cloned() else {
-        return;
+    done_tx: &mpsc::UnboundedSender<String>,
+    running: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+) -> bool {
+    let (cfg, pair) = {
+        let snap = shared_cfg.read().expect("cfg lock");
+        (
+            snap.clone(),
+            snap.pairs.iter().find(|p| p.id == pair_id).cloned(),
+        )
     };
-    execute_pair_with_status(&cfg_snapshot, &pair, status_tx, ctx).await;
+    let Some(pair) = pair else {
+        return false;
+    };
+    start_pair_sync(cfg, pair, status_tx, ctx, done_tx, running)
 }
 
 async fn execute_pair_with_status(
@@ -856,6 +1091,7 @@ async fn execute_pair_with_status(
             PairRuntimeStatus {
                 state: PairRunState::Syncing,
                 last_message: "Syncing...".into(),
+                ..Default::default()
             },
         );
     });
@@ -870,6 +1106,7 @@ async fn execute_pair_with_status(
                     PairRuntimeStatus {
                         state: PairRunState::Error,
                         last_message: format!("Invalid RAM budget: {err}"),
+                        ..Default::default()
                     },
                 );
             });
@@ -891,6 +1128,44 @@ async fn execute_pair_with_status(
         }
     });
 
+    // Progress events only arrive per finished file, so sample the pool for
+    // live bytes, speed and the time left while a large file moves.
+    let pool_live = pool.clone();
+    let status_tx_rate = status_tx.clone();
+    let ctx_rate = ctx.clone();
+    let pair_id_rate = pair.id.clone();
+    let rate_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        let mut last_bytes = 0u64;
+        let mut last_at = Instant::now();
+        let mut smoothed: f64 = 0.0;
+        loop {
+            tick.tick().await;
+            let live = pool_live.live_bytes();
+            let now = Instant::now();
+            let dt = now.duration_since(last_at).as_secs_f64();
+            // Only measure when bytes moved, so the speed does not flicker to
+            // zero between two chunks and back.
+            if live > last_bytes && dt >= 0.2 {
+                let instant = live.saturating_sub(last_bytes) as f64 / dt;
+                smoothed = if smoothed <= 0.0 {
+                    instant
+                } else {
+                    smoothed * 0.6 + instant * 0.4
+                };
+                last_bytes = live;
+                last_at = now;
+            }
+            status_tx_rate.send_modify(|s| {
+                s.pair_rates.insert(pair_id_rate.clone(), smoothed);
+                if let Some(p) = s.active_progress.get_mut(&pair_id_rate) {
+                    p.bytes_done = live;
+                }
+            });
+            ctx_rate.request_repaint();
+        }
+    });
+
     let outcome = run_sync_pair_async_with_options(
         db_path,
         pair,
@@ -900,6 +1175,7 @@ async fn execute_pair_with_status(
     )
     .await;
     let _ = prog_task.await;
+    rate_task.abort();
 
     let has_conflicts = matches!(&outcome, Ok(r) if r.conflicts > 0);
     if cfg.notifications_enabled {
@@ -934,11 +1210,13 @@ async fn execute_pair_with_status(
 
     status_tx.send_modify(|s| {
         s.active_progress.remove(&pair.id);
+        s.pair_rates.remove(&pair.id);
         let runtime = match outcome {
             Ok(report) => status_from_report(&report),
             Err(err) => PairRuntimeStatus {
                 state: PairRunState::Error,
                 last_message: err,
+                ..Default::default()
             },
         };
         push_activity(
@@ -1009,15 +1287,47 @@ fn push_activity(
     }
 }
 
+fn now_stamp() -> String {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    human_stamp(&format_utc_compact(now_secs))
+}
+
+/// `20261210-004416` -> `2026-12-10 00:44`, so the pair card reads easily.
+fn human_stamp(compact: &str) -> String {
+    let Some((date, time)) = compact.split_once('-') else {
+        return compact.to_string();
+    };
+    if date.len() != 8 || time.len() < 4 {
+        return compact.to_string();
+    }
+    format!(
+        "{}-{}-{} {}:{}",
+        &date[0..4],
+        &date[4..6],
+        &date[6..8],
+        &time[0..2],
+        &time[2..4]
+    )
+}
+
 fn status_from_report(r: &SyncReport) -> PairRuntimeStatus {
     if let Some(reason) = &r.paused_reason {
         return PairRuntimeStatus {
             state: PairRunState::Paused,
             last_message: reason.clone(),
+            ..Default::default()
         };
     }
     PairRuntimeStatus {
         state: PairRunState::Synced,
+        last_run: Some(LastRun {
+            when: now_stamp(),
+            files: r.total_transferred_files(),
+            bytes: r.bytes_transferred,
+        }),
         last_message: format!(
             "up={} down={} del={} skip={} conflicts={} ({} B)",
             r.uploaded,
@@ -1027,5 +1337,20 @@ fn status_from_report(r: &SyncReport) -> PairRuntimeStatus {
             r.conflicts,
             r.bytes_transferred
         ),
+    }
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::human_stamp;
+
+    #[test]
+    fn compact_stamp_becomes_readable() {
+        assert_eq!(human_stamp("20261210-004416"), "2026-12-10 00:44");
+    }
+
+    #[test]
+    fn an_unexpected_stamp_is_kept() {
+        assert_eq!(human_stamp("now"), "now");
     }
 }

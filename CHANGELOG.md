@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Linux packages in the release:** the release workflow now builds a `.deb`, an `.rpm` and an Arch `.pkg.tar.zst` with nFPM, and attaches each one plus a checksum to the release, so Linux users can install without building.
+- **Sync feedback per pair:** every pair card now shows a progress bar and a line of text. While a pair syncs, it shows the percent, files done, bytes done and the current file. When it is done, it shows the full bar, the file count, the size and the time of the last run.
+- **Speed and time left:** while a pair syncs, its bar shows the speed and the time left, for example `38% — 768.0 KB of 2.0 MB • 128.0 KB/s • 10 s left — big.bin`. The byte count now grows during a large file, not only when the file finishes.
+- **Stop a running pair:** while a pair syncs, its card shows **Stop**. Each pair now runs in its own task, so the app can stop a long transfer instead of waiting for it to finish. The card and the activity log report the stop.
+- **Accounts in Settings:** a new card lists the remote sign-ins that the pairs use, shows whether the system keyring holds the secret for each one, and offers **Sign in** (Nextcloud and Google Drive) and **Forget stored secret**.
 
 ### Changed
 
