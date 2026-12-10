@@ -109,6 +109,11 @@ jobs:
           tar -xzf /tmp/nfpm.tar.gz -C /tmp nfpm
           sudo install -m755 /tmp/nfpm /usr/local/bin/nfpm
           nfpm --version
+          # cargo puts the binaries in target/<target>/release, and nfpm.yaml
+          # reads them from target/release.
+          mkdir -p target/release
+          cp "target/${{ matrix.target }}/release/syncbear" \
+             "target/${{ matrix.target }}/release/syncbear-gui" target/release/
           export VERSION="${TAG#v}"
           for packager in deb rpm archlinux; do
             nfpm package --config packaging/nfpm.yaml --packager "$packager" --target dist/
