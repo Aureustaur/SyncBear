@@ -184,32 +184,23 @@ jobs:
         shell: bash
         run: |
           # nfpm skips a missing source file without an error, so look inside
-          # each package instead of trusting the exit code.
+          # each package instead of trusting the exit code. Write the file list
+          # to a file first: a pipe into `grep -q` breaks the unpacker.
           sudo apt-get install -y --no-install-recommends libarchive-tools
-          for pkg in dist/syncbear_*.deb; do
-            dpkg-deb -c "$pkg" | grep -q "overlayicon/libsyncbearoverlayplugin.so" \
-              || { echo "plugin missing from $pkg"; exit 1; }
-            dpkg-deb -c "$pkg" | grep -q "syncbear_emblem.py" \
-              || { echo "emblem module missing from $pkg"; exit 1; }
-            dpkg-deb -c "$pkg" | grep -q "emblem-syncbear-synced.svg" \
-              || { echo "badge icons missing from $pkg"; exit 1; }
-          done
-          for pkg in dist/syncbear-*.rpm dist/syncbear-*.pkg.tar.zst; do
-            bsdtar -tf "$pkg" | grep -q "overlayicon/libsyncbearoverlayplugin.so" \
-              || { echo "plugin missing from $pkg"; exit 1; }
-            bsdtar -tf "$pkg" | grep -q "syncbear_emblem.py" \
-              || { echo "emblem module missing from $pkg"; exit 1; }
-            bsdtar -tf "$pkg" | grep -q "emblem-syncbear-synced.svg" \
-              || { echo "badge icons missing from $pkg"; exit 1; }
-          done
+          list="${RUNNER_TEMP}/package-files.txt"
+          wanted="overlayicon/libsyncbearoverlayplugin.so syncbear_emblem.py emblem-syncbear-synced.svg syncbear_status.py"
+          fail=0
           for pkg in dist/syncbear_*.deb dist/syncbear-*.rpm dist/syncbear-*.pkg.tar.zst; do
             case "$pkg" in
-              *.deb) list="dpkg-deb -c" ;;
-              *) list="bsdtar -tf" ;;
+              *.deb) dpkg-deb -c "$pkg" > "$list" ;;
+              *) bsdtar -tf "$pkg" > "$list" ;;
             esac
-            $list "$pkg" | grep -q "syncbear_status.py" \
-              || { echo "file-manager extension missing from $pkg"; exit 1; }
+            for want in $wanted; do
+              grep -q "$want" "$list" || { echo "$want missing from $pkg"; fail=1; }
+            done
+            echo "checked $pkg"
           done
+          [ "$fail" -eq 0 ] || exit 1
           echo "All three packages carry the plugin, the icons and the extensions."
 
       - name: Package Windows zip
