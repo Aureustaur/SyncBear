@@ -404,6 +404,9 @@ pub struct SyncPair {
     pub excluded_paths: Vec<String>,
     #[serde(default = "default_poll_interval_secs")]
     pub poll_interval_secs: u64,
+    /// Start a sync when the app launches, in `LaunchSyncMode::Selected` mode.
+    #[serde(default = "default_true")]
+    pub start_on_launch: bool,
 }
 
 impl SyncPair {
@@ -528,11 +531,25 @@ impl Default for DeleteGuardConfig {
     }
 }
 
+/// Which pairs start a sync when the app launches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchSyncMode {
+    /// Start every enabled pair.
+    #[default]
+    All,
+    /// Start only the pairs that have `SyncPair::start_on_launch` set.
+    Selected,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub db_path: PathBuf,
     pub minimize_to_tray: bool,
     pub autostart_enabled: bool,
+    /// What starts a sync when the app opens.
+    #[serde(default)]
+    pub launch_sync: LaunchSyncMode,
     #[serde(default)]
     pub theme_mode: ThemeMode,
     #[serde(default = "default_true")]
@@ -556,6 +573,7 @@ impl Default for AppConfig {
             db_path: data_dir.join("state.db"),
             minimize_to_tray: true,
             autostart_enabled: false,
+            launch_sync: LaunchSyncMode::All,
             theme_mode: ThemeMode::System,
             notifications_enabled: true,
             use_xwayland_for_tray: false,
@@ -1091,6 +1109,7 @@ mod tests {
             ignore_patterns: vec!["*.tmp".into()],
             excluded_paths: vec![],
             poll_interval_secs: 60,
+            start_on_launch: true,
         }
     }
 
@@ -1287,6 +1306,7 @@ mod tests {
             ignore_patterns: vec![],
             excluded_paths: vec![],
             poll_interval_secs: 60,
+            start_on_launch: true,
         };
         let report = engine::run_sync_pair_with_guard(
             &db,

@@ -14,9 +14,12 @@ use syncbear_core::{
     build_driver, cleanup_deselected_local_only, credentials, preview_sync_pair_async_with_guard,
     resolve_conflict, run_sync_pair_async_with_options, scan_pair_conflicts, start_pair_watcher,
     AppConfig, BufferPool, ConflictRecord, ConflictResolution, DeletePolicy, DirChild, Endpoint,
-    SyncPair, SyncPlanPreview, SyncProgress, SyncReport,
+    LaunchSyncMode, SyncPair, SyncPlanPreview, SyncProgress, SyncReport,
 };
 use tokio::sync::{mpsc, watch};
+
+/// Wait this long before the launch syncs start, so the window draws first.
+const LAUNCH_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairRunState {
@@ -344,8 +347,25 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                 // Pairs still running from the last "Sync All" press.
                 let mut sync_all_left: usize = 0;
 
+                // The pairs picked for launch start after a short delay, not on
+                // the first 5 s tick, so the window can draw first.
+                let mut launch_at = Some(tokio::time::Instant::now() + LAUNCH_DELAY);
+
                 loop {
                     tokio::select! {
+                        _ = tokio::time::sleep_until(
+                            launch_at.unwrap_or_else(tokio::time::Instant::now)
+                        ), if launch_at.is_some() => {
+                            launch_at = None;
+                            start_launch_pairs(
+                                &cfg_clone,
+                                &status_tx,
+                                &ctx,
+                                &done_tx,
+                                &mut running,
+                                &mut last_run_by_pair,
+                            );
+                        }
                         maybe_done = done_rx.recv() => {
                             if let Some(done_id) = maybe_done {
                                 running.remove(&done_id);
@@ -1169,6 +1189,48 @@ async fn list_dir_children_with_override(
 /// Start one pair in its own task, so the runner still answers commands while
 /// the transfer runs. That is what lets `CancelPair` stop a long sync.
 /// Returns false when that pair already runs.
+/// Pair ids to start when the app launches: every enabled pair in `All` mode,
+/// or only the enabled pairs the user picked in `Selected` mode.
+/// Start the pairs picked for launch. Enabled pairs that are not picked are
+/// held for one full poll interval, so they do not start on the first tick.
+fn start_launch_pairs(
+    cfg_clone: &Arc<RwLock<AppConfig>>,
+    status_tx: &watch::Sender<RunnerSnapshot>,
+    ctx: &egui::Context,
+    done_tx: &mpsc::UnboundedSender<String>,
+    running: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    last_run_by_pair: &mut HashMap<String, Instant>,
+) {
+    let cfg_snap = cfg_clone.read().expect("cfg lock").clone();
+    let picked: HashSet<String> = launch_pair_ids(&cfg_snap).into_iter().collect();
+    let now = Instant::now();
+    let mut started = 0usize;
+    for pair in cfg_snap.pairs.iter().filter(|p| p.enabled).cloned() {
+        last_run_by_pair.insert(pair.id.clone(), now);
+        if !picked.contains(&pair.id) {
+            continue;
+        }
+        if start_pair_sync(cfg_snap.clone(), pair, status_tx, ctx, done_tx, running) {
+            started += 1;
+        }
+    }
+    if started > 0 {
+        status_tx.send_modify(|s| {
+            s.last_global_msg = format!("Started {started} pair(s) at launch");
+        });
+        ctx.request_repaint();
+    }
+}
+
+fn launch_pair_ids(cfg: &AppConfig) -> Vec<String> {
+    cfg.pairs
+        .iter()
+        .filter(|p| p.enabled)
+        .filter(|p| cfg.launch_sync == LaunchSyncMode::All || p.start_on_launch)
+        .map(|p| p.id.clone())
+        .collect()
+}
+
 fn start_pair_sync(
     cfg: AppConfig,
     pair: SyncPair,
@@ -1512,6 +1574,58 @@ mod rate_tests {
         assert!(again.moving);
         let measured = tracker.update(192 * 1024, at(base, 7000));
         assert!(measured.bytes_per_sec > 60_000.0, "{measured:?}");
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::{launch_pair_ids, AppConfig, Endpoint, LaunchSyncMode, SyncPair};
+    use std::path::PathBuf;
+    use syncbear_core::SyncDirection;
+
+    fn pair(id: &str, enabled: bool, start_on_launch: bool) -> SyncPair {
+        SyncPair {
+            id: id.into(),
+            name: id.into(),
+            enabled,
+            direction: SyncDirection::Bidirectional,
+            source: Endpoint::Local {
+                path: PathBuf::from("/tmp/src"),
+            },
+            target: Endpoint::Local {
+                path: PathBuf::from("/tmp/dst"),
+            },
+            db_path_override: None,
+            ignore_patterns: Vec::new(),
+            excluded_paths: Vec::new(),
+            poll_interval_secs: 60,
+            start_on_launch,
+        }
+    }
+
+    #[test]
+    fn all_mode_starts_every_enabled_pair() {
+        let mut cfg = AppConfig::default();
+        cfg.pairs = vec![
+            pair("a", true, true),
+            pair("b", true, false),
+            pair("off", false, true),
+        ];
+        cfg.launch_sync = LaunchSyncMode::All;
+        assert_eq!(launch_pair_ids(&cfg), vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn selected_mode_starts_only_the_picked_pairs() {
+        let mut cfg = AppConfig::default();
+        cfg.pairs = vec![
+            pair("a", true, true),
+            pair("b", true, false),
+            pair("off", false, true),
+        ];
+        cfg.launch_sync = LaunchSyncMode::Selected;
+        // Only the picked pair starts: "b" is not picked, "off" is disabled.
+        assert_eq!(launch_pair_ids(&cfg), vec!["a".to_string()]);
     }
 }
 

@@ -262,6 +262,7 @@ fn run_wizard(force_advanced: bool) {
         ignore_patterns: vec!["*.tmp".into(), "*.part".into(), ".DS_Store".into()],
         excluded_paths: Vec::new(),
         poll_interval_secs: 60,
+        start_on_launch: true,
     });
 
     match open_state_db(&cfg.db_path) {

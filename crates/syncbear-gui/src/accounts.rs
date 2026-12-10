@@ -262,6 +262,7 @@ mod tests {
             ignore_patterns: Vec::new(),
             excluded_paths: Vec::new(),
             poll_interval_secs: 60,
+            start_on_launch: true,
         }
     }
 

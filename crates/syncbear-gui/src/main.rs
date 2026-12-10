@@ -28,7 +28,7 @@ use std::sync::mpsc::{self, Receiver};
 use syncbear_core::{install_autostart_service, is_autostart_installed, remove_autostart_service};
 use syncbear_core::{
     expand_tilde, is_path_excluded, open_state_db, AppConfig, ConflictResolution, DeletePolicy,
-    Endpoint, SyncDirection, SyncPair, SyncProgress, ThemeMode,
+    Endpoint, LaunchSyncMode, SyncDirection, SyncPair, SyncProgress, ThemeMode,
 };
 use theme::{apply_theme, probe_system_theme, AppliedTheme, SystemThemeSnapshot};
 use tray::{spawn_tray, TrayController, TrayEvent, TrayStatus};
@@ -557,8 +557,9 @@ impl SyncBearGui {
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                 .collect();
+            let pair_id = format!("{slug}-{idx}");
             self.cfg.pairs.push(SyncPair {
-                id: format!("{slug}-{idx}"),
+                id: pair_id.clone(),
                 name,
                 enabled: true,
                 direction,
@@ -568,6 +569,7 @@ impl SyncBearGui {
                 ignore_patterns,
                 excluded_paths,
                 poll_interval_secs,
+                start_on_launch: true,
             });
             self.wizard_excluded_paths.clear();
             self.nc_password.clear();
@@ -733,6 +735,7 @@ impl SyncBearGui {
         let mut pair_to_edit: Option<usize> = None;
         let mut pair_to_selective: Option<usize> = None;
         let mut pair_to_delete: Option<usize> = None;
+        let mut pair_to_launch: Option<usize> = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             if self.cfg.pairs.is_empty() {
@@ -872,6 +875,15 @@ impl SyncBearGui {
                         if ui.button(if p.enabled { "Pause" } else { "Enable" }).clicked() {
                             pair_to_toggle = Some(idx);
                         }
+                        if self.cfg.launch_sync == LaunchSyncMode::Selected {
+                            let mut start_at_launch = p.start_on_launch;
+                            if ui
+                                .checkbox(&mut start_at_launch, "Start at launch")
+                                .changed()
+                            {
+                                pair_to_launch = Some(idx);
+                            }
+                        }
                         if ui.button("Edit").clicked() {
                             pair_to_edit = Some(idx);
                         }
@@ -913,6 +925,12 @@ impl SyncBearGui {
         }
         if let Some(idx) = pair_to_selective {
             self.open_selective_sync_for_pair(idx);
+        }
+        if let Some(idx) = pair_to_launch {
+            if let Some(p) = self.cfg.pairs.get_mut(idx) {
+                p.start_on_launch = !p.start_on_launch;
+            }
+            self.save_config();
         }
         if let Some(idx) = pair_to_delete {
             self.cfg.pairs.remove(idx);
@@ -1423,6 +1441,31 @@ impl SyncBearGui {
             ui.label(
                 egui::RichText::new(
                     "Login autostart uses systemd user units on Linux. Use macOS Login Items or Windows Startup Apps on this platform.",
+                )
+                .small()
+                .color(self.applied_theme.muted_text),
+            );
+
+            ui.add_space(8.0);
+            ui.strong("Syncs at app launch");
+            let mut launch_mode = self.cfg.launch_sync;
+            ui.radio_value(
+                &mut launch_mode,
+                LaunchSyncMode::All,
+                "Start every enabled pair",
+            );
+            ui.radio_value(
+                &mut launch_mode,
+                LaunchSyncMode::Selected,
+                "Start only the pairs marked \"Start at launch\"",
+            );
+            if launch_mode != self.cfg.launch_sync {
+                self.cfg.launch_sync = launch_mode;
+                self.save_config();
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Picked pairs start a sync a moment after the app opens, once the window has drawn. Every other enabled pair still syncs on its own interval.",
                 )
                 .small()
                 .color(self.applied_theme.muted_text),
@@ -3128,6 +3171,105 @@ fn main() -> eframe::Result {
 }
 
 #[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use crate::runner::{spawn_runner, RunnerSnapshot};
+    use std::time::{Duration, Instant};
+
+    fn local_pair(
+        id: &str,
+        dir: &PathBuf,
+        poll_interval_secs: u64,
+        start_on_launch: bool,
+    ) -> SyncPair {
+        SyncPair {
+            id: id.into(),
+            name: id.into(),
+            enabled: true,
+            direction: SyncDirection::UploadOnly,
+            source: Endpoint::Local {
+                path: dir.join(format!("{id}-src")),
+            },
+            target: Endpoint::Local {
+                path: dir.join(format!("{id}-dst")),
+            },
+            db_path_override: None,
+            ignore_patterns: Vec::new(),
+            excluded_paths: Vec::new(),
+            poll_interval_secs,
+            start_on_launch,
+        }
+    }
+
+    fn ran(snapshot: &RunnerSnapshot, id: &str) -> bool {
+        snapshot
+            .pair_statuses
+            .get(id)
+            .is_some_and(|p| matches!(p.state, PairRunState::Syncing | PairRunState::Synced))
+    }
+
+    fn wait_for_picked(
+        rx: &mut tokio::sync::watch::Receiver<RunnerSnapshot>,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if ran(&rx.borrow(), "picked") {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        ran(&rx.borrow(), "picked")
+    }
+
+    #[test]
+    fn picked_pair_starts_at_launch_and_the_others_wait() {
+        let dir = std::env::temp_dir().join(format!("syncbear-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.db_path = dir.join("state.db");
+        // Long interval: only the launch start can run a pair in this test.
+        cfg.pairs = vec![
+            local_pair("picked", &dir, 3600, true),
+            local_pair("other", &dir, 3600, false),
+        ];
+        cfg.launch_sync = LaunchSyncMode::Selected;
+        for pair in &cfg.pairs {
+            if let Endpoint::Local { path } = &pair.source {
+                std::fs::create_dir_all(path).unwrap();
+            }
+            if let Endpoint::Local { path } = &pair.target {
+                std::fs::create_dir_all(path).unwrap();
+            }
+        }
+
+        let handle = spawn_runner(cfg, egui::Context::default());
+        let mut rx = handle.status_rx.clone();
+
+        // The short launch delay lets the window draw first.
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(
+            !ran(&rx.borrow(), "picked"),
+            "the picked pair started before the launch delay"
+        );
+
+        assert!(
+            wait_for_picked(&mut rx, Duration::from_secs(10)),
+            "the picked pair did not start at launch"
+        );
+        assert!(
+            !ran(&rx.borrow(), "other"),
+            "a pair that was not picked started at launch"
+        );
+
+        let _ = handle.cmd_tx.send(RunnerCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod cancel_tests {
     use super::*;
     use crate::runner::{spawn_runner, RunnerSnapshot};
@@ -3176,6 +3318,7 @@ mod cancel_tests {
             ignore_patterns: Vec::new(),
             excluded_paths: Vec::new(),
             poll_interval_secs: 3600,
+            start_on_launch: true,
         }];
 
         let handle = spawn_runner(cfg, egui::Context::default());
