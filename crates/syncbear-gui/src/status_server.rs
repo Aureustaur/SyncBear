@@ -208,8 +208,16 @@ fn local_roots(pair: &SyncPair) -> impl Iterator<Item = &Path> {
         })
 }
 
+/// The real path, also when the item does not exist yet (a new file, or one
+/// that an ignore rule hides): resolve the deepest folder that exists.
 fn canonical_or_self(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => canonical_or_self(parent).join(name),
+        _ => path.to_path_buf(),
+    }
 }
 
 #[cfg(test)]

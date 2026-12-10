@@ -155,6 +155,15 @@ fn entries_identical(src: &FileEntry, dst: &FileEntry) -> bool {
     src.size == dst.size && (src.mtime_ms / 1000 - dst.mtime_ms / 1000).abs() <= 2
 }
 
+/// The relative path of a new conflict copy, always with `/` separators.
+///
+/// A path built on Windows carries `\`, and the sync layer rejects that.
+fn conflict_rel_for(rel: &str, now: u64) -> String {
+    conflict_path_for(Path::new(rel), now)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 /// Blocking entrypoint executing any `SyncPair` across any `StorageDriver` endpoints.
 pub fn run_sync_pair(
     db_path: &Path,
@@ -818,9 +827,7 @@ async fn plan_pair_ops(
                                 src_existing: Some(s.clone()),
                             });
                         } else if d_mod && s_mod {
-                            let conflict_rel = conflict_path_for(Path::new(&rel), now)
-                                .to_string_lossy()
-                                .into_owned();
+                            let conflict_rel = conflict_rel_for(&rel, now);
                             ops.push(EngineOp::ConflictCopyAndSync {
                                 rel_path: rel,
                                 winner_is_src: false,
@@ -833,9 +840,7 @@ async fn plan_pair_ops(
                         }
                     }
                     (SyncDirection::DownloadOnly, None) => {
-                        let conflict_rel = conflict_path_for(Path::new(&rel), now)
-                            .to_string_lossy()
-                            .into_owned();
+                        let conflict_rel = conflict_rel_for(&rel, now);
                         ops.push(EngineOp::ConflictCopyAndSync {
                             rel_path: rel,
                             winner_is_src: false,
@@ -859,9 +864,7 @@ async fn plan_pair_ops(
                                 src_existing: Some(s.clone()),
                             }),
                             (true, true) => {
-                                let conflict_rel = conflict_path_for(Path::new(&rel), now)
-                                    .to_string_lossy()
-                                    .into_owned();
+                                let conflict_rel = conflict_rel_for(&rel, now);
                                 ops.push(EngineOp::ConflictCopyAndSync {
                                     rel_path: rel,
                                     winner_is_src: s.mtime_ms >= d.mtime_ms,
@@ -874,9 +877,7 @@ async fn plan_pair_ops(
                         }
                     }
                     (SyncDirection::Bidirectional, None) => {
-                        let conflict_rel = conflict_path_for(Path::new(&rel), now)
-                            .to_string_lossy()
-                            .into_owned();
+                        let conflict_rel = conflict_rel_for(&rel, now);
                         ops.push(EngineOp::ConflictCopyAndSync {
                             rel_path: rel,
                             winner_is_src: s.mtime_ms >= d.mtime_ms,
