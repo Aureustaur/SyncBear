@@ -24,6 +24,8 @@ const LAUNCH_DELAY: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairRunState {
     Idle,
+    /// Picked for launch: the short startup pause before the sync begins.
+    Starting,
     Syncing,
     Synced,
     Paused,
@@ -310,8 +312,27 @@ pub struct RunnerHandle {
 pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle {
     let shared_cfg = Arc::new(RwLock::new(initial_cfg.clone()));
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<RunnerCommand>();
+    // Pairs picked for launch say so during the short startup pause, so the
+    // window does not look idle while it waits.
+    let starting: HashMap<String, PairRuntimeStatus> = launch_pair_ids(&initial_cfg)
+        .into_iter()
+        .map(|id| {
+            let status = PairRuntimeStatus {
+                state: PairRunState::Starting,
+                last_message: "Starting…".into(),
+                ..Default::default()
+            };
+            (id, status)
+        })
+        .collect();
+    let initial_msg = if starting.is_empty() {
+        "Background runner ready".to_string()
+    } else {
+        format!("Starting {} pair(s)…", starting.len())
+    };
     let initial_snapshot = RunnerSnapshot {
-        last_global_msg: "Background runner ready".into(),
+        last_global_msg: initial_msg,
+        pair_statuses: starting,
         ..Default::default()
     };
     let (status_tx, status_rx) = watch::channel(initial_snapshot);

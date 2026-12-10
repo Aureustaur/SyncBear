@@ -767,6 +767,7 @@ impl SyncBearGui {
                 } else {
                     match rt_status.state {
                         PairRunState::Idle => ("Idle", self.applied_theme.accent),
+                        PairRunState::Starting => ("Starting", self.applied_theme.warning),
                         PairRunState::Syncing => ("Syncing", self.applied_theme.warning),
                         PairRunState::Synced => ("Synced", self.applied_theme.success),
                         PairRunState::Paused => ("Paused", self.applied_theme.warning),
@@ -2942,6 +2943,16 @@ fn pair_feedback(
             },
             animating: false,
         },
+        PairRunState::Starting => PairFeedback {
+            frac: 0.0,
+            tone: BarTone::Warning,
+            text: if status.last_message.is_empty() {
+                "Starting…".into()
+            } else {
+                status.last_message.clone()
+            },
+            animating: true,
+        },
         PairRunState::Idle => PairFeedback {
             frac: 0.0,
             tone: BarTone::Muted,
@@ -2984,6 +2995,15 @@ mod status_tests {
             last_message: String::new(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn starting_pair_says_the_sync_will_begin() {
+        let mut st = status(PairRunState::Starting);
+        st.last_message = "Starting…".into();
+        let feedback = pair_feedback(PairRunState::Starting, None, &st, None);
+        assert_eq!(feedback.text, "Starting…");
+        assert!(feedback.animating);
     }
 
     #[test]
@@ -3250,10 +3270,20 @@ mod launch_tests {
 
         // The short launch delay lets the window draw first.
         std::thread::sleep(Duration::from_secs(1));
-        assert!(
-            !ran(&rx.borrow(), "picked"),
-            "the picked pair started before the launch delay"
-        );
+        {
+            let waiting = rx.borrow();
+            assert!(
+                waiting
+                    .pair_statuses
+                    .get("picked")
+                    .is_some_and(|p| p.state == PairRunState::Starting),
+                "the picked pair did not say it was starting"
+            );
+            assert!(
+                !ran(&waiting, "picked"),
+                "the picked pair started before the launch delay"
+            );
+        }
 
         assert!(
             wait_for_picked(&mut rx, Duration::from_secs(10)),
