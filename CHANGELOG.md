@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Linux packages in the release:** the release workflow now builds a `.deb`, an `.rpm` and an Arch `.pkg.tar.zst` with nFPM, and attaches each one plus a checksum to the release, so Linux users can install without building.
+
 ## [1.0.0] - 2026-12-09
 
 ### Added

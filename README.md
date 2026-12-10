@@ -77,6 +77,16 @@ cargo test --workspace
 cargo build --release --workspace
 ```
 
+### Install from a Release Package (Linux)
+
+Each Linux release has a `.deb`, an `.rpm` and an Arch package, with a `.sha256` file next to each one. The packages install `/usr/bin/syncbear`, `/usr/bin/syncbear-gui`, the app launcher and the icon.
+
+```bash
+sudo apt install ./syncbear_1.0.0-1_amd64.deb          # Debian, Ubuntu
+sudo dnf install ./syncbear-1.0.0-1.x86_64.rpm         # Fedora, RHEL
+sudo pacman -U ./syncbear-1.0.0-1-x86_64.pkg.tar.zst   # Arch, CachyOS
+```
+
 ### Local Install & Build Auto-Sync (Arch / CachyOS)
 
 ```bash

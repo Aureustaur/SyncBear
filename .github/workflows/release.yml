@@ -16,6 +16,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  NFPM_VERSION: "2.46.3"
 
 jobs:
   build:
@@ -98,6 +99,35 @@ jobs:
           echo "CHECKSUM=${ARCHIVE}.sha256" >> "$GITHUB_ENV"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
 
+      - name: Build Linux packages (.deb, .rpm, Arch)
+        if: matrix.archive == 'tar.gz' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          curl -fsSL -o /tmp/nfpm.tar.gz \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          tar -xzf /tmp/nfpm.tar.gz -C /tmp nfpm
+          sudo install -m755 /tmp/nfpm /usr/local/bin/nfpm
+          nfpm --version
+          export VERSION="${TAG#v}"
+          for packager in deb rpm archlinux; do
+            nfpm package --config packaging/nfpm.yaml --packager "$packager" --target dist/
+          done
+          ls -l dist
+          for pkg in dist/syncbear_*.deb dist/syncbear-*.rpm dist/syncbear-*.pkg.tar.zst; do
+            (cd dist && sha256sum "$(basename "$pkg")" > "$(basename "$pkg").sha256")
+          done
+          PACKAGES=$(ls dist/syncbear_*.deb dist/syncbear-*.rpm dist/syncbear-*.pkg.tar.zst)
+          CHECKSUMS=$(ls dist/syncbear_*.deb.sha256 dist/syncbear-*.rpm.sha256 dist/syncbear-*.pkg.tar.zst.sha256)
+          {
+            echo "PACKAGES<<EOF"
+            echo "$PACKAGES"
+            echo "EOF"
+            echo "CHECKSUMS<<EOF"
+            echo "$CHECKSUMS"
+            echo "EOF"
+          } >> "$GITHUB_ENV"
+
       - name: Package Windows zip
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -124,4 +154,9 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "SyncBear $TAG" --notes "Release $TAG"
           fi
-          gh release upload "$TAG" "$ARCHIVE" "$CHECKSUM" --clobber
+          files=("$ARCHIVE" "$CHECKSUM")
+          if [ -n "${PACKAGES:-}" ]; then
+            # Word splitting is wanted here: the lists are newline separated paths.
+            files+=($PACKAGES $CHECKSUMS)
+          fi
+          gh release upload "$TAG" "${files[@]}" --clobber
