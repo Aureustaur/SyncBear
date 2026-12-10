@@ -1359,6 +1359,18 @@ mod tests {
     use super::*;
     use crate::Endpoint;
 
+    /// Windows puts a `\` in a path it builds, and the sync layer rejects that.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_conflict_copy_rel_path_uses_forward_slashes() {
+        let rel = conflict_rel_for("skip/b.txt", 1_700_000_000);
+        assert_eq!(rel, "skip/b.syncbear-conflict-20231114-221320.txt");
+        assert!(
+            crate::safe_join_rel(Path::new("root"), &rel).is_ok(),
+            "the sync layer must accept {rel:?}"
+        );
+    }
+
     #[test]
     fn test_unified_engine_local_and_dropbox_stub() {
         let root = std::env::temp_dir().join(format!("syncbear-engine-{}", std::process::id()));
