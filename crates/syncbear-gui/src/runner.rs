@@ -48,6 +48,8 @@ pub struct PairRuntimeStatus {
     pub state: PairRunState,
     pub last_message: String,
     pub last_run: Option<LastRun>,
+    /// When the current run started, so the bar can count while it scans.
+    pub started: Option<Instant>,
 }
 
 impl Default for PairRuntimeStatus {
@@ -56,6 +58,7 @@ impl Default for PairRuntimeStatus {
             state: PairRunState::Idle,
             last_message: "Waiting for first sync".into(),
             last_run: None,
+            started: None,
         }
     }
 }
@@ -1263,6 +1266,14 @@ fn start_pair_sync(
     if running.contains_key(&pair.id) {
         return false;
     }
+    // A pair that starts while the app still says "Starting …" would leave
+    // that message on screen for the whole run, so name the pair instead.
+    let started_name = pair.name.clone();
+    status_tx.send_modify(|s| {
+        if s.last_global_msg.starts_with("Starting ") {
+            s.last_global_msg = format!("Syncing {started_name}…");
+        }
+    });
     let id_for_map = pair.id.clone();
     let id_for_task = pair.id.clone();
     let status = status_tx.clone();
@@ -1309,6 +1320,7 @@ async fn execute_pair_with_status(
             PairRuntimeStatus {
                 state: PairRunState::Syncing,
                 last_message: "Syncing...".into(),
+                started: Some(Instant::now()),
                 ..Default::default()
             },
         );
@@ -1540,6 +1552,7 @@ fn status_from_report(r: &SyncReport) -> PairRuntimeStatus {
             r.conflicts,
             r.bytes_transferred
         ),
+        started: None,
     }
 }
 

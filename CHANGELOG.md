@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A slow scan no longer looks frozen:** while a pair scans and there is no file progress yet, the bar counts the seconds, for example `Scanning for changes… 7 s`. The footer also names the pair that just started, so the app-launch text does not stay on screen for the whole run.
 - **The pair wizard no longer freezes on a locked keyring:** the wizard now sends the secret to a worker thread, the same way the Accounts card does it. A locked or slow keyring waits there, not on the window, and the footer reports the result.
 
 ### Removed

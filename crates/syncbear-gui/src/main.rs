@@ -2847,10 +2847,21 @@ fn pair_feedback(
     match state {
         PairRunState::Syncing => {
             let Some(prog) = prog else {
+                // A long scan sends no progress, so count the seconds to show
+                // that the pair is still working.
+                let waited = status
+                    .started
+                    .map(|at| at.elapsed().as_secs())
+                    .unwrap_or(0);
+                let text = if waited >= 1 {
+                    format!("Scanning for changes… {waited} s")
+                } else {
+                    "Scanning for changes…".to_string()
+                };
                 return PairFeedback {
                     frac: 0.0,
                     tone: BarTone::Warning,
-                    text: "Scanning for changes…".into(),
+                    text,
                     animating: true,
                 };
             };
@@ -3048,6 +3059,15 @@ mod status_tests {
         );
         assert!(feedback.animating);
         assert!(feedback.text.contains("Scanning"));
+    }
+
+    #[test]
+    fn a_long_scan_counts_the_seconds() {
+        let mut st = status(PairRunState::Syncing);
+        st.started = Some(std::time::Instant::now() - std::time::Duration::from_secs(7));
+        let feedback = pair_feedback(PairRunState::Syncing, None, &st, None);
+        assert_eq!(feedback.text, "Scanning for changes… 7 s");
+        assert!(feedback.animating);
     }
 
     #[test]
