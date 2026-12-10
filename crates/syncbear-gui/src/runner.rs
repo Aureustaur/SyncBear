@@ -86,6 +86,48 @@ pub struct PreviewState {
     pub result: Option<Result<SyncPlanPreview, String>>,
 }
 
+/// A secret the pair wizard wants to keep in the keyring.
+#[derive(Debug, Clone)]
+pub enum EndpointSecret {
+    Nextcloud {
+        url: String,
+        user: String,
+        password: String,
+    },
+    WebDav {
+        url: String,
+        user: String,
+        password: String,
+    },
+    Dropbox {
+        token: String,
+    },
+    GoogleDrive {
+        token: String,
+    },
+}
+
+impl EndpointSecret {
+    /// Write the secret with the keyring API. It can block, so only call it
+    /// from a worker thread.
+    fn store(&self) -> Result<(), String> {
+        match self {
+            Self::Nextcloud {
+                url,
+                user,
+                password,
+            } => credentials::set_nextcloud_password(url, user, password),
+            Self::WebDav {
+                url,
+                user,
+                password,
+            } => credentials::set_webdav_password(url, user, password),
+            Self::Dropbox { token } => credentials::set_dropbox_token(None, token),
+            Self::GoogleDrive { token } => credentials::set_gdrive_token(None, token),
+        }
+    }
+}
+
 /// Speed shown on a running pair's bar.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PairRate {
@@ -235,6 +277,12 @@ pub enum RunnerCommand {
     /// Ask the keyring about these accounts, on a worker thread.
     CheckAccountSecrets {
         accounts: Vec<accounts::AccountRow>,
+    },
+    /// Save a wizard secret to the keyring, on a worker thread, so a locked
+    /// keyring cannot freeze the window.
+    StoreEndpointSecret {
+        label: String,
+        secret: EndpointSecret,
     },
     /// Delete the stored secret for one account, on a worker thread.
     ForgetAccountSecret {
@@ -794,6 +842,22 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                         s.account_secrets = secrets;
                                         s.accounts_checking = false;
                                     });
+                                    ctx.request_repaint();
+                                }
+                                Some(RunnerCommand::StoreEndpointSecret { label, secret }) => {
+                                    let outcome =
+                                        tokio::task::spawn_blocking(move || secret.store())
+                                            .await
+                                            .unwrap_or_else(|e| Err(format!("task error: {e}")));
+                                    let msg = match outcome {
+                                        Ok(()) => {
+                                            format!("Saved the {label} secret in the keyring")
+                                        }
+                                        Err(err) => {
+                                            format!("Keyring warning: could not save the {label} secret: {err}")
+                                        }
+                                    };
+                                    status_tx.send_modify(|s| s.last_global_msg = msg);
                                     ctx.request_repaint();
                                 }
                                 Some(RunnerCommand::ForgetAccountSecret { account }) => {

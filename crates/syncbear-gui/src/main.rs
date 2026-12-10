@@ -14,8 +14,8 @@ use dialogs::{
 
 use eframe::egui;
 use runner::{
-    spawn_runner, PairRate, PairRunState, PairRuntimeStatus, RunnerCommand, RunnerHandle,
-    RunnerSnapshot,
+    spawn_runner, EndpointSecret, PairRate, PairRunState, PairRuntimeStatus, RunnerCommand,
+    RunnerHandle, RunnerSnapshot,
 };
 use selective::{
     format_bytes, has_excluded_descendant, is_node_checked, toggle_node_selection, ItemPresence,
@@ -27,8 +27,8 @@ use std::sync::mpsc::{self, Receiver};
 #[cfg(target_os = "linux")]
 use syncbear_core::{install_autostart_service, is_autostart_installed, remove_autostart_service};
 use syncbear_core::{
-    credentials, expand_tilde, is_path_excluded, open_state_db, AppConfig, ConflictResolution,
-    DeletePolicy, Endpoint, SyncDirection, SyncPair, SyncProgress, ThemeMode,
+    expand_tilde, is_path_excluded, open_state_db, AppConfig, ConflictResolution, DeletePolicy,
+    Endpoint, SyncDirection, SyncPair, SyncProgress, ThemeMode,
 };
 use theme::{apply_theme, probe_system_theme, AppliedTheme, SystemThemeSnapshot};
 use tray::{spawn_tray, TrayController, TrayEvent, TrayStatus};
@@ -459,34 +459,48 @@ impl SyncBearGui {
 
     fn add_or_update_pair_from_wizard(&mut self) {
         let target = self.build_wizard_target();
-        if self.target_kind == 0
-            && !self.nc_password.is_empty()
-            && let Err(err) =
-                credentials::set_nextcloud_password(&self.nc_url, &self.nc_user, &self.nc_password)
-        {
-            self.status_msg = format!("Keyring warning: {err}");
-        }
-        if self.target_kind == 1
-            && !self.dropbox_token.is_empty()
-            && let Err(err) = credentials::set_dropbox_token(None, &self.dropbox_token)
-        {
-            self.status_msg = format!("Keyring warning: {err}");
-        }
-        if self.target_kind == 2
-            && !self.gdrive_token.is_empty()
-            && let Err(err) = credentials::set_gdrive_token(None, &self.gdrive_token)
-        {
-            self.status_msg = format!("Keyring warning: {err}");
-        }
-        if self.target_kind == 5
-            && !self.webdav_password.is_empty()
-            && let Err(err) = credentials::set_webdav_password(
-                &self.webdav_url,
-                &self.webdav_user,
-                &self.webdav_password,
-            )
-        {
-            self.status_msg = format!("Keyring warning: {err}");
+        // The keyring can block while it is locked, so the runner writes the
+        // secret and the footer shows the result.
+        let endpoint_secret = if self.target_kind == 0 && !self.nc_password.is_empty() {
+            Some((
+                "Nextcloud".to_string(),
+                EndpointSecret::Nextcloud {
+                    url: self.nc_url.clone(),
+                    user: self.nc_user.clone(),
+                    password: self.nc_password.clone(),
+                },
+            ))
+        } else if self.target_kind == 1 && !self.dropbox_token.is_empty() {
+            Some((
+                "Dropbox".to_string(),
+                EndpointSecret::Dropbox {
+                    token: self.dropbox_token.clone(),
+                },
+            ))
+        } else if self.target_kind == 2 && !self.gdrive_token.is_empty() {
+            Some((
+                "Google Drive".to_string(),
+                EndpointSecret::GoogleDrive {
+                    token: self.gdrive_token.clone(),
+                },
+            ))
+        } else if self.target_kind == 5 && !self.webdav_password.is_empty() {
+            Some((
+                "WebDAV".to_string(),
+                EndpointSecret::WebDav {
+                    url: self.webdav_url.clone(),
+                    user: self.webdav_user.clone(),
+                    password: self.webdav_password.clone(),
+                },
+            ))
+        } else {
+            None
+        };
+        if let Some((label, secret)) = endpoint_secret {
+            let _ = self
+                .runner
+                .cmd_tx
+                .send(RunnerCommand::StoreEndpointSecret { label, secret });
         }
 
         let direction = self.wizard_direction();

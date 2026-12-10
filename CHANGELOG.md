@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Install steps follow the release:** the README install commands match any file version (`syncbear_*_amd64.deb`), and the release workflow writes each release's download table from the names it built, so no file name rots after a version bump.
 
+### Fixed
+
+- **The pair wizard no longer freezes on a locked keyring:** the wizard now sends the secret to a worker thread, the same way the Accounts card does it. A locked or slow keyring waits there, not on the window, and the footer reports the result.
+
 ### Removed
 
 - **`packaging/PKGBUILD`:** the nFPM file (`packaging/nfpm.yaml`) is now the only definition of the Arch package, so the release package and a source build cannot list different files or dependencies.
