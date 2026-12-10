@@ -4,7 +4,7 @@ use crate::credentials::{
 };
 use crate::providers::{DirChild, FileEntry, StorageDriver};
 use crate::timeparse::parse_rfc3339_to_epoch_ms;
-use crate::{build_http_client, matches_ignore, temp_path_for, BufferPool};
+use crate::{build_http_client, matches_ignore, temp_path_for, BufferPool, ScanCounter};
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -471,7 +471,11 @@ impl StorageDriver for GoogleDriveDriver {
             .collect())
     }
 
-    async fn list_files(&self, ignores: &[String]) -> Result<Vec<FileEntry>, String> {
+    async fn list_files(
+        &self,
+        ignores: &[String],
+        scan: Option<Arc<ScanCounter>>,
+    ) -> Result<Vec<FileEntry>, String> {
         let root_id = if let Some(id) = &self.folder_id {
             id.clone()
         } else if self.remote_path.is_empty() {
@@ -519,6 +523,9 @@ impl StorageDriver for GoogleDriveDriver {
                             .as_deref()
                             .and_then(parse_rfc3339_to_epoch_ms)
                             .unwrap_or(0);
+                        if let Some(counter) = scan.as_deref() {
+                            counter.add_file(size);
+                        }
                         files_out.push(FileEntry {
                             rel_path: rel,
                             size,

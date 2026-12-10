@@ -2853,11 +2853,18 @@ fn pair_feedback(
                     .started
                     .map(|at| at.elapsed().as_secs())
                     .unwrap_or(0);
-                let text = if waited >= 1 {
+                let mut text = if waited >= 1 {
                     format!("Scanning for changes… {waited} s")
                 } else {
                     "Scanning for changes…".to_string()
                 };
+                // Show what the scan has already looked at, so it reads as work.
+                if status.scan_files > 0 {
+                    text.push_str(&format!(" • {} files", status.scan_files));
+                    if status.scan_bytes > 0 {
+                        text.push_str(&format!(" • {}", format_bytes(status.scan_bytes as i64)));
+                    }
+                }
                 return PairFeedback {
                     frac: 0.0,
                     tone: BarTone::Warning,
@@ -3068,6 +3075,19 @@ mod status_tests {
         let feedback = pair_feedback(PairRunState::Syncing, None, &st, None);
         assert_eq!(feedback.text, "Scanning for changes… 7 s");
         assert!(feedback.animating);
+    }
+
+    #[test]
+    fn a_scan_shows_the_files_it_looked_at() {
+        let mut st = status(PairRunState::Syncing);
+        st.started = Some(std::time::Instant::now() - std::time::Duration::from_secs(12));
+        st.scan_files = 1_234;
+        st.scan_bytes = 5 * 1024 * 1024;
+        let feedback = pair_feedback(PairRunState::Syncing, None, &st, None);
+        assert_eq!(
+            feedback.text,
+            "Scanning for changes… 12 s • 1234 files • 5.0 MB"
+        );
     }
 
     #[test]

@@ -5,9 +5,13 @@ pub mod nextcloud;
 use crate::providers::dropbox::DropboxDriver;
 use crate::providers::gdrive::GoogleDriveDriver;
 use crate::providers::nextcloud::NextcloudClient;
-use crate::{collect_local_files, expand_tilde, stream_copy_bounded, BufferPool, Endpoint};
+use crate::{
+    collect_local_files_with_scan, expand_tilde, stream_copy_bounded, BufferPool, Endpoint,
+    ScanCounter,
+};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +40,11 @@ pub trait StorageDriver: Send + Sync {
     async fn test_connection(&self) -> Result<String, String>;
     async fn list_dir_children(&self, rel_dir: &str) -> Result<Vec<DirChild>, String>;
     async fn list_subdirs(&self, rel_dir: &str) -> Result<Vec<String>, String>;
-    async fn list_files(&self, ignores: &[String]) -> Result<Vec<FileEntry>, String>;
+    async fn list_files(
+        &self,
+        ignores: &[String],
+        scan: Option<Arc<ScanCounter>>,
+    ) -> Result<Vec<FileEntry>, String>;
     async fn download_to_local(
         &self,
         entry: &FileEntry,
@@ -151,11 +159,15 @@ impl StorageDriver for LocalFsDriver {
             .collect())
     }
 
-    async fn list_files(&self, ignores: &[String]) -> Result<Vec<FileEntry>, String> {
+    async fn list_files(
+        &self,
+        ignores: &[String],
+        scan: Option<Arc<ScanCounter>>,
+    ) -> Result<Vec<FileEntry>, String> {
         let root = self.root.clone();
         let ignores_c = ignores.to_vec();
         tokio::task::spawn_blocking(move || {
-            let scanned = collect_local_files(&root, &ignores_c)
+            let scanned = collect_local_files_with_scan(&root, &ignores_c, scan.as_deref())
                 .map_err(|e| format!("scan {}: {e}", root.display()))?;
             Ok(scanned
                 .into_values()
@@ -271,8 +283,12 @@ impl WebDavDriver {
     }
 }
 
-async fn dav_list_files(client: NextcloudClient, ignores: &[String]) -> Result<Vec<FileEntry>, String> {
-    let entries = client.list_remote(ignores).await?;
+async fn dav_list_files(
+    client: NextcloudClient,
+    ignores: &[String],
+    scan: Option<Arc<ScanCounter>>,
+) -> Result<Vec<FileEntry>, String> {
+    let entries = client.list_remote(ignores, scan.as_deref()).await?;
     Ok(entries
         .into_iter()
         .map(|e| FileEntry {
@@ -333,8 +349,12 @@ impl StorageDriver for NextcloudDriver {
         self.client()?.list_subdirs(rel_dir).await
     }
 
-    async fn list_files(&self, ignores: &[String]) -> Result<Vec<FileEntry>, String> {
-        dav_list_files(self.client()?, ignores).await
+    async fn list_files(
+        &self,
+        ignores: &[String],
+        scan: Option<Arc<ScanCounter>>,
+    ) -> Result<Vec<FileEntry>, String> {
+        dav_list_files(self.client()?, ignores, scan).await
     }
 
     async fn download_to_local(
@@ -391,8 +411,12 @@ impl StorageDriver for WebDavDriver {
         self.client()?.list_subdirs(rel_dir).await
     }
 
-    async fn list_files(&self, ignores: &[String]) -> Result<Vec<FileEntry>, String> {
-        dav_list_files(self.client()?, ignores).await
+    async fn list_files(
+        &self,
+        ignores: &[String],
+        scan: Option<Arc<ScanCounter>>,
+    ) -> Result<Vec<FileEntry>, String> {
+        dav_list_files(self.client()?, ignores, scan).await
     }
 
     async fn download_to_local(

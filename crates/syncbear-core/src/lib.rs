@@ -15,6 +15,7 @@ pub use engine::{
     cleanup_deselected_local_only, preview_sync_pair, preview_sync_pair_async,
     preview_sync_pair_async_with_guard, preview_sync_pair_with_guard, run_sync_pair,
     run_sync_pair_async, run_sync_pair_async_with_options, run_sync_pair_async_with_progress,
+    run_sync_pair_async_with_scan,
     run_sync_pair_with_guard, SelectiveCleanupReport, SyncPlanPreview, SyncProgress,
 };
 pub use providers::{
@@ -112,6 +113,36 @@ impl RamBudget {
 struct BandwidthLimiter {
     bytes_per_sec: u64,
     next_slot: Mutex<tokio::time::Instant>,
+}
+
+/// Live count of the files and bytes a scan has looked at, so the UI can show
+/// that a long scan is doing real work.
+#[derive(Debug, Default)]
+pub struct ScanCounter {
+    files: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl ScanCounter {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Count one file the scan has looked at.
+    pub fn add_file(&self, bytes: i64) {
+        self.files.fetch_add(1, Ordering::Relaxed);
+        if bytes > 0 {
+            self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn files(&self) -> u64 {
+        self.files.load(Ordering::Relaxed)
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
 }
 
 /// Semaphore-backed transfer and chunk-buffer pool bounding RAM usage (and optional bandwidth).
@@ -1029,9 +1060,18 @@ pub fn collect_local_files(
     root: &Path,
     ignores: &[String],
 ) -> std::io::Result<HashMap<String, LocalScannedFile>> {
+    collect_local_files_with_scan(root, ignores, None)
+}
+
+/// Same as `collect_local_files`, but counts each file into `scan` as it walks.
+pub fn collect_local_files_with_scan(
+    root: &Path,
+    ignores: &[String],
+    scan: Option<&ScanCounter>,
+) -> std::io::Result<HashMap<String, LocalScannedFile>> {
     let mut vec_out = Vec::new();
     if root.exists() {
-        collect_files_recursive(root, root, ignores, &mut vec_out)?;
+        collect_files_recursive(root, root, ignores, &mut vec_out, scan)?;
     }
     let mut map = HashMap::with_capacity(vec_out.len());
     for (rel_path, abs_path, size, mtime_secs) in vec_out {
@@ -1053,6 +1093,7 @@ fn collect_files_recursive(
     dir: &Path,
     ignores: &[String],
     out: &mut Vec<(String, PathBuf, i64, i64)>,
+    scan: Option<&ScanCounter>,
 ) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -1067,7 +1108,7 @@ fn collect_files_recursive(
         }
         let meta = entry.metadata()?;
         if meta.is_dir() {
-            collect_files_recursive(root, &path, ignores, out)?;
+            collect_files_recursive(root, &path, ignores, out, scan)?;
         } else if meta.is_file() {
             let mtime = meta
                 .modified()
@@ -1075,6 +1116,9 @@ fn collect_files_recursive(
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
+            if let Some(counter) = scan {
+                counter.add_file(meta.len() as i64);
+            }
             out.push((rel, path, meta.len() as i64, mtime));
         }
     }
@@ -1126,6 +1170,30 @@ mod tests {
             max_bandwidth_kbps: 0,
         };
         assert!(too_small.validate().is_err());
+    }
+
+    #[test]
+    fn scan_counter_adds_files_and_bytes() {
+        let counter = ScanCounter::new();
+        assert_eq!(counter.files(), 0);
+        counter.add_file(100);
+        counter.add_file(0);
+        assert_eq!(counter.files(), 2);
+        assert_eq!(counter.bytes(), 100);
+    }
+
+    #[test]
+    fn local_scan_counts_files_into_the_counter() {
+        let dir = make_temp_dir("scan-count");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        std::fs::write(dir.join("sub/b.txt"), b"world!").unwrap();
+        let counter = ScanCounter::new();
+        let found = collect_local_files_with_scan(&dir, &[], Some(counter.as_ref())).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(counter.files(), 2);
+        assert_eq!(counter.bytes(), 11);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

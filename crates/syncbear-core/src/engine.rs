@@ -2,7 +2,8 @@ use crate::providers::{build_driver, FileEntry, StorageDriver};
 use crate::{
     conflict_path_for, delete_file_state, is_path_excluded, load_pair_file_states,
     normalize_rel_path, now_epoch_secs, open_state_db, upsert_synced_state, BaselineState,
-    BufferPool, DeleteGuardConfig, DeletePolicy, RamBudget, SyncDirection, SyncPair, SyncReport,
+    BufferPool, DeleteGuardConfig, DeletePolicy, RamBudget, ScanCounter, SyncDirection, SyncPair,
+    SyncReport,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -229,7 +230,7 @@ pub async fn preview_sync_pair_async_with_guard(
     pair: &SyncPair,
     guard: &DeleteGuardConfig,
 ) -> Result<SyncPlanPreview, String> {
-    let planned = plan_pair_ops(db_path, pair, true).await?;
+    let planned = plan_pair_ops(db_path, pair, true, None).await?;
     let (filtered_ops, mut report) = apply_delete_guard(planned.transfer_ops, planned.report, guard);
     let mut preview = SyncPlanPreview {
         pair_id: pair.id.clone(),
@@ -277,7 +278,28 @@ pub async fn run_sync_pair_async_with_options(
     guard: &DeleteGuardConfig,
     progress_tx: Option<mpsc::UnboundedSender<SyncProgress>>,
 ) -> Result<SyncReport, String> {
-    let planned = plan_pair_ops(db_path, pair, false).await?;
+    run_sync_pair_async_with_scan(
+        db_path,
+        pair,
+        pool,
+        guard,
+        progress_tx,
+        ScanCounter::new(),
+    )
+    .await
+}
+
+/// Same as `run_sync_pair_async_with_options`, but counts the files and bytes
+/// the scan looks at into `scan`, so the UI can show the scan working.
+pub async fn run_sync_pair_async_with_scan(
+    db_path: &Path,
+    pair: &SyncPair,
+    pool: &BufferPool,
+    guard: &DeleteGuardConfig,
+    progress_tx: Option<mpsc::UnboundedSender<SyncProgress>>,
+    scan: Arc<ScanCounter>,
+) -> Result<SyncReport, String> {
+    let planned = plan_pair_ops(db_path, pair, false, Some(scan)).await?;
     if planned.report.paused_reason.is_some() {
         return Ok(planned.report);
     }
@@ -683,6 +705,7 @@ async fn plan_pair_ops(
     db_path: &Path,
     pair: &SyncPair,
     read_only_db: bool,
+    scan: Option<Arc<ScanCounter>>,
 ) -> Result<PlannedPair, String> {
     let mut report = SyncReport {
         pair_id: pair.id.clone(),
@@ -715,8 +738,8 @@ async fn plan_pair_ops(
 
     let effective_ignores = pair.effective_ignore_patterns();
     let (src_vec, dst_vec) = futures_util::try_join!(
-        src_driver.list_files(&effective_ignores),
-        dst_driver.list_files(&effective_ignores)
+        src_driver.list_files(&effective_ignores, scan.clone()),
+        dst_driver.list_files(&effective_ignores, scan)
     )?;
 
     let src_map: HashMap<String, FileEntry> = src_vec

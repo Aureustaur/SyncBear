@@ -1,7 +1,7 @@
 use crate::credentials::get_dropbox_token;
 use crate::providers::{DirChild, FileEntry, StorageDriver};
 use crate::timeparse::parse_rfc3339_to_epoch_ms;
-use crate::{matches_ignore, temp_path_for, BufferPool};
+use crate::{matches_ignore, temp_path_for, BufferPool, ScanCounter};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -9,6 +9,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use reqwest::Client;
 use serde::Deserialize;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -318,7 +319,11 @@ impl StorageDriver for DropboxDriver {
             .collect())
     }
 
-    async fn list_files(&self, ignores: &[String]) -> Result<Vec<FileEntry>, String> {
+    async fn list_files(
+        &self,
+        ignores: &[String],
+        scan: Option<Arc<ScanCounter>>,
+    ) -> Result<Vec<FileEntry>, String> {
         let root_full = dropbox_full_path(&self.root_path, "");
         let entries = self.list_folder_entries(&root_full, true).await?;
         let mut out = Vec::new();
@@ -337,6 +342,9 @@ impl StorageDriver for DropboxDriver {
                 .as_deref()
                 .and_then(parse_rfc3339_to_epoch_ms)
                 .unwrap_or(0);
+            if let Some(counter) = scan.as_deref() {
+                counter.add_file(item.size.unwrap_or(0));
+            }
             out.push(FileEntry {
                 rel_path: rel,
                 size: item.size.unwrap_or(0),

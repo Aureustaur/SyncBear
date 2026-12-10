@@ -12,9 +12,10 @@ use syncbear_core::providers::StorageDriver;
 use syncbear_core::timeparse::format_utc_compact;
 use syncbear_core::{
     build_driver, cleanup_deselected_local_only, credentials, preview_sync_pair_async_with_guard,
-    resolve_conflict, run_sync_pair_async_with_options, scan_pair_conflicts, start_pair_watcher,
+    resolve_conflict,     run_sync_pair_async_with_scan, scan_pair_conflicts, start_pair_watcher,
     AppConfig, BufferPool, ConflictRecord, ConflictResolution, DeletePolicy, DirChild, Endpoint,
-    LaunchSyncMode, SyncPair, SyncPlanPreview, SyncProgress, SyncReport,
+    LaunchSyncMode, PairWatcherHandle, ScanCounter, SyncPair, SyncPlanPreview, SyncProgress,
+    SyncReport,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -50,6 +51,9 @@ pub struct PairRuntimeStatus {
     pub last_run: Option<LastRun>,
     /// When the current run started, so the bar can count while it scans.
     pub started: Option<Instant>,
+    /// Files and bytes the scan has looked at so far in this run.
+    pub scan_files: u64,
+    pub scan_bytes: u64,
 }
 
 impl Default for PairRuntimeStatus {
@@ -59,6 +63,8 @@ impl Default for PairRuntimeStatus {
             last_message: "Waiting for first sync".into(),
             last_run: None,
             started: None,
+            scan_files: 0,
+            scan_bytes: 0,
         }
     }
 }
@@ -354,11 +360,32 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
 
             rt.block_on(async move {
                 let (watch_tx, mut watch_rx) = mpsc::unbounded_channel::<String>();
-                let mut _watcher = {
-                    let cfg_snap = cfg_clone.read().expect("cfg lock").clone();
-                    start_pair_watcher(&cfg_snap.pairs, Duration::from_secs(2), watch_tx.clone()).ok()
-                };
-                refresh_conflicts(&cfg_clone, &status_tx, &ctx).await;
+                // Building the watcher walks every folder under the pair roots,
+                // which can take a while on a big tree. Keep the handle alive in
+                // a slot and do the walk in the background, so it cannot hold up
+                // the launch sync.
+                let watcher_slot: Arc<std::sync::Mutex<Option<PairWatcherHandle>>> =
+                    Arc::new(std::sync::Mutex::new(None));
+                {
+                    let slot = Arc::clone(&watcher_slot);
+                    let pairs = cfg_clone.read().expect("cfg lock").pairs.clone();
+                    let tx = watch_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if let Ok(handle) = start_pair_watcher(&pairs, Duration::from_secs(2), tx) {
+                            *slot.lock().expect("watcher slot") = Some(handle);
+                        }
+                    });
+                }
+                // The conflict scan can take a long time on a big folder, so run
+                // it in the background. It must not hold up the launch sync.
+                {
+                    let cfg_c = Arc::clone(&cfg_clone);
+                    let status_c = status_tx.clone();
+                    let ctx_c = ctx.clone();
+                    tokio::spawn(async move {
+                        refresh_conflicts(&cfg_c, &status_c, &ctx_c).await;
+                    });
+                }
 
                 let mut ticker = tokio::time::interval(Duration::from_secs(5));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -612,11 +639,18 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                 }
                                 Some(RunnerCommand::ReloadConfig) => {
                                     let cfg_snap = cfg_clone.read().expect("cfg lock").clone();
-                                    _watcher = start_pair_watcher(
-                                        &cfg_snap.pairs,
-                                        Duration::from_secs(2),
-                                        watch_tx.clone(),
-                                    ).ok();
+                                    {
+                                        let slot = Arc::clone(&watcher_slot);
+                                        let pairs = cfg_snap.pairs.clone();
+                                        let tx = watch_tx.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            if let Ok(handle) =
+                                                start_pair_watcher(&pairs, Duration::from_secs(2), tx)
+                                            {
+                                                *slot.lock().expect("watcher slot") = Some(handle);
+                                            }
+                                        });
+                                    }
                                     refresh_conflicts(&cfg_clone, &status_tx, &ctx).await;
                                 }
                                 Some(RunnerCommand::SetPaused(paused)) => {
@@ -1364,6 +1398,10 @@ async fn execute_pair_with_status(
     let status_tx_rate = status_tx.clone();
     let ctx_rate = ctx.clone();
     let pair_id_rate = pair.id.clone();
+    // The scan can take a while before the first progress event, so the same
+    // tick also copies its file and byte counts into the pair status.
+    let scan = ScanCounter::new();
+    let scan_tick = Arc::clone(&scan);
     let rate_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         let mut tracker = RateTracker::new(Instant::now());
@@ -1371,22 +1409,29 @@ async fn execute_pair_with_status(
             tick.tick().await;
             let live = pool_live.live_bytes();
             let rate = tracker.update(live, Instant::now());
+            let scan_files = scan_tick.files();
+            let scan_bytes = scan_tick.bytes();
             status_tx_rate.send_modify(|s| {
                 s.pair_rates.insert(pair_id_rate.clone(), rate);
                 if let Some(p) = s.active_progress.get_mut(&pair_id_rate) {
                     p.bytes_done = live;
+                }
+                if let Some(p) = s.pair_statuses.get_mut(&pair_id_rate) {
+                    p.scan_files = scan_files;
+                    p.scan_bytes = scan_bytes;
                 }
             });
             ctx_rate.request_repaint();
         }
     });
 
-    let outcome = run_sync_pair_async_with_options(
+    let outcome = run_sync_pair_async_with_scan(
         db_path,
         pair,
         &pool,
         &cfg.delete_guard,
         Some(prog_tx),
+        scan,
     )
     .await;
     let _ = prog_task.await;
@@ -1553,6 +1598,7 @@ fn status_from_report(r: &SyncReport) -> PairRuntimeStatus {
             r.bytes_transferred
         ),
         started: None,
+        ..Default::default()
     }
 }
 

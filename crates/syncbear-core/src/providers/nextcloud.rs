@@ -3,7 +3,7 @@ use crate::credentials::{
 };
 use crate::providers::DirChild;
 use crate::timeparse::parse_rfc2822_to_epoch_ms;
-use crate::{matches_ignore, temp_path_for, BufferPool};
+use crate::{matches_ignore, temp_path_for, BufferPool, ScanCounter};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
@@ -282,7 +282,11 @@ impl NextcloudClient {
             .collect())
     }
 
-    pub async fn list_remote(&self, ignores: &[String]) -> Result<Vec<NextcloudEntry>, String> {
+    pub async fn list_remote(
+        &self,
+        ignores: &[String],
+        scan: Option<&ScanCounter>,
+    ) -> Result<Vec<NextcloudEntry>, String> {
         let mut results = Vec::new();
         let mut queue = VecDeque::new();
         queue.push_back(String::new());
@@ -301,6 +305,9 @@ impl NextcloudClient {
                 if entry.is_dir {
                     queue.push_back(entry.rel_path);
                 } else {
+                    if let Some(counter) = scan {
+                        counter.add_file(entry.size);
+                    }
                     results.push(entry);
                 }
             }

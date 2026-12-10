@@ -22,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A slow scan no longer looks frozen:** while a pair scans and there is no file progress yet, the bar counts the seconds, for example `Scanning for changes… 7 s`. The footer also names the pair that just started, so the app-launch text does not stay on screen for the whole run.
+- **The app-launch sync no longer waits on startup work:** the runner now builds the file watcher and the conflict scan in the background. On a big folder those steps took many seconds, so the card sat on **Starting** long after the app opened, before any sync began.
+- **A slow scan no longer looks frozen:** while a pair scans and there is no file progress yet, the bar counts the seconds and shows what the scan has looked at so far, for example `Scanning for changes… 7 s • 1234 files • 5.0 MB`. The footer also names the pair that just started, so the app-launch text does not stay on screen for the whole run.
 - **The pair wizard no longer freezes on a locked keyring:** the wizard now sends the secret to a worker thread, the same way the Accounts card does it. A locked or slow keyring waits there, not on the window, and the footer reports the result.
 
 ### Removed
