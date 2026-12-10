@@ -1,0 +1,11 @@
+{
+    "KPlugin": {
+        "Description": "Shows the SyncBear sync state of each file and folder",
+        "Icon": "emblem-syncbear-synced",
+        "Name": "SyncBear status icons",
+        "ServiceTypes": [
+            "KOverlayIconPlugin"
+        ],
+        "Version": "1.0.0"
+    }
+}

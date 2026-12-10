@@ -18,7 +18,8 @@ description: |
   SyncBear keeps every transfer inside a fixed memory budget, tracks
   three-way state in SQLite WAL, and verifies mounts before it deletes
   files. This package installs the syncbear CLI and the syncbear-gui
-  desktop app, a .desktop launcher and the app icon.
+  desktop app, a .desktop launcher, the app icon, and the status badges
+  for the Dolphin, Nemo, GNOME Files and Caja file managers.
 
 contents:
   - src: target/release/syncbear
@@ -46,6 +47,52 @@ contents:
     file_info:
       mode: 0644
 
+  # Status badges for file managers. The plugin goes where Qt looks on each
+  # format: Debian uses the multiarch folder, RPM uses lib64, Arch uses lib.
+  - src: dist/kde/plugin/libsyncbearoverlayplugin.so
+    dst: /usr/lib/x86_64-linux-gnu/qt6/plugins/kf6/overlayicon/libsyncbearoverlayplugin.so
+    packager: deb
+    file_info:
+      mode: 0755
+  - src: dist/kde/plugin/libsyncbearoverlayplugin.so
+    dst: /usr/lib64/qt6/plugins/kf6/overlayicon/libsyncbearoverlayplugin.so
+    packager: rpm
+    file_info:
+      mode: 0755
+  - src: dist/kde/plugin/libsyncbearoverlayplugin.so
+    dst: /usr/lib/qt6/plugins/kf6/overlayicon/libsyncbearoverlayplugin.so
+    packager: archlinux
+    file_info:
+      mode: 0755
+
+  # One shared emblem icon set for Dolphin, Nemo, Nautilus and Caja.
+  - src: packaging/kde-overlay-plugin/icons/
+    dst: /usr/share/icons/hicolor/scalable/emblems/
+    file_info:
+      mode: 0644
+
+  # Emblem extensions for Nemo, GNOME Files (Nautilus) and Caja. They do
+  # nothing unless the matching file manager and Python binding are present.
+  - src: packaging/file-manager-emblems/syncbear_emblem.py
+    dst: /usr/share/syncbear/syncbear_emblem.py
+    file_info:
+      mode: 0644
+  - src: packaging/file-manager-emblems/nautilus/syncbear_status.py
+    dst: /usr/share/nautilus-python/extensions/syncbear_status.py
+    file_info:
+      mode: 0644
+  - src: packaging/file-manager-emblems/nemo/syncbear_status.py
+    dst: /usr/share/nemo-python/extensions/syncbear_status.py
+    file_info:
+      mode: 0644
+  - src: packaging/file-manager-emblems/caja/syncbear_status.py
+    dst: /usr/share/caja-python/extensions/syncbear_status.py
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: packaging/postinstall.sh
+
 depends:
   - dbus
   - libxkbcommon
@@ -60,6 +107,12 @@ overrides:
       - libwayland-client0
       - libgl1
       - libsecret-1-0
+    # The badges need Qt 6, KF6 KIO and a Python binding. Each one is weak, so
+    # the files stay harmless when the file manager is not there.
+    recommends:
+      - libqt6network6
+      - libkf6kiocore6
+      - python3-gi
   rpm:
     depends:
       - glibc >= 2.35
@@ -68,6 +121,10 @@ overrides:
       - libwayland-client
       - mesa-libGL
       - libsecret
+    recommends:
+      - qt6-qtbase
+      - kf6-kio
+      - python3-gobject
   archlinux:
     depends:
       - glibc
@@ -76,3 +133,5 @@ overrides:
       - wayland
       - mesa
       - libsecret
+    # nfpm has no weak dependencies for Arch, so the Qt/KF6 packages and the
+    # Python bindings stay optional here.

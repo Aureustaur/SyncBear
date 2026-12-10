@@ -76,6 +76,9 @@ jobs:
           key: release-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build release binaries
+        env:
+          # Baked into the app so its update check knows its own version.
+          SYNCBEAR_VERSION: ${{ github.event.inputs.tag || github.ref_name }}
         run: cargo build --release --workspace --target ${{ matrix.target }}
 
       - name: Package Unix archive
@@ -98,6 +101,27 @@ jobs:
           echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
           echo "CHECKSUM=${ARCHIVE}.sha256" >> "$GITHUB_ENV"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Build the Dolphin overlay plugin for the packages
+        if: matrix.archive == 'tar.gz' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          # Build in Debian trixie so the library also runs on Fedora and Arch:
+          # an older glibc still runs everywhere newer.
+          mkdir -p dist/kde/plugin
+          docker run --rm -v "$PWD:/src" -w /src debian:trixie bash -eu -c '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends \
+              cmake g++ extra-cmake-modules \
+              libkf6kio-dev libkf6coreaddons-dev qt6-base-dev
+            cmake -S packaging/kde-overlay-plugin -B /tmp/kde-build \
+              -DCMAKE_BUILD_TYPE=Release
+            cmake --build /tmp/kde-build -j"$(nproc)"
+            cp /tmp/kde-build/lib/kf6/overlayicon/libsyncbearoverlayplugin.so \
+              dist/kde/plugin/
+          '
+          test -f dist/kde/plugin/libsyncbearoverlayplugin.so
+          ls -l dist/kde/plugin
 
       - name: Build Linux packages (.deb, .rpm, Arch)
         if: matrix.archive == 'tar.gz' && runner.os == 'Linux'
@@ -154,6 +178,39 @@ jobs:
             echo "Each asset has a \`.sha256\` file next to it. To check the download, run \`sha256sum -c ./*.sha256\` in the folder that holds the files."
           } > dist/download-notes.md
           cat dist/download-notes.md
+
+      - name: Check that each package carries the badge files
+        if: matrix.archive == 'tar.gz' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          # nfpm skips a missing source file without an error, so look inside
+          # each package instead of trusting the exit code.
+          sudo apt-get install -y --no-install-recommends libarchive-tools
+          for pkg in dist/syncbear_*.deb; do
+            dpkg-deb -c "$pkg" | grep -q "overlayicon/libsyncbearoverlayplugin.so" \
+              || { echo "plugin missing from $pkg"; exit 1; }
+            dpkg-deb -c "$pkg" | grep -q "syncbear_emblem.py" \
+              || { echo "emblem module missing from $pkg"; exit 1; }
+            dpkg-deb -c "$pkg" | grep -q "emblem-syncbear-synced.svg" \
+              || { echo "badge icons missing from $pkg"; exit 1; }
+          done
+          for pkg in dist/syncbear-*.rpm dist/syncbear-*.pkg.tar.zst; do
+            bsdtar -tf "$pkg" | grep -q "overlayicon/libsyncbearoverlayplugin.so" \
+              || { echo "plugin missing from $pkg"; exit 1; }
+            bsdtar -tf "$pkg" | grep -q "syncbear_emblem.py" \
+              || { echo "emblem module missing from $pkg"; exit 1; }
+            bsdtar -tf "$pkg" | grep -q "emblem-syncbear-synced.svg" \
+              || { echo "badge icons missing from $pkg"; exit 1; }
+          done
+          for pkg in dist/syncbear_*.deb dist/syncbear-*.rpm dist/syncbear-*.pkg.tar.zst; do
+            case "$pkg" in
+              *.deb) list="dpkg-deb -c" ;;
+              *) list="bsdtar -tf" ;;
+            esac
+            $list "$pkg" | grep -q "syncbear_status.py" \
+              || { echo "file-manager extension missing from $pkg"; exit 1; }
+          done
+          echo "All three packages carry the plugin, the icons and the extensions."
 
       - name: Package Windows zip
         if: matrix.archive == 'zip'

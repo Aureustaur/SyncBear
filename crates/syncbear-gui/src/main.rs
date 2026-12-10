@@ -5,6 +5,7 @@ mod notify;
 mod runner;
 mod selective;
 mod single_instance;
+mod status_server;
 mod theme;
 mod tray;
 
@@ -24,14 +25,23 @@ use single_instance::{InstanceEvent, InstanceGuard};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use syncbear_core::{install_autostart_service, is_autostart_installed, remove_autostart_service};
 use syncbear_core::{
-    expand_tilde, is_path_excluded, open_state_db, AppConfig, ConflictResolution, DeletePolicy,
-    Endpoint, LaunchSyncMode, SyncDirection, SyncPair, SyncProgress, ThemeMode,
+    expand_tilde, is_path_excluded, open_state_db, update_check, AppConfig, ConflictResolution,
+    DeletePolicy, Endpoint, LaunchSyncMode, SyncDirection, SyncPair, SyncProgress, ThemeMode,
 };
 use theme::{apply_theme, probe_system_theme, AppliedTheme, SystemThemeSnapshot};
 use tray::{spawn_tray, TrayController, TrayEvent, TrayStatus};
+
+/// Result of the optional update check, for the Settings card.
+enum UpdateState {
+    Idle,
+    Checking,
+    Done(update_check::ReleaseInfo),
+    Failed(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -101,8 +111,11 @@ struct SyncBearGui {
     error_badge: Option<egui::TextureHandle>,
     instance_rx: Option<Receiver<InstanceEvent>>,
     _instance_guard: Option<InstanceGuard>,
+    _status_server: Option<status_server::StatusServer>,
     dialog_tx: mpsc::Sender<DialogResult>,
     dialog_rx: Receiver<DialogResult>,
+    update_rx: Option<Receiver<Result<update_check::ReleaseInfo, String>>>,
+    update_state: UpdateState,
     logo_texture: Option<egui::TextureHandle>,
     sys_theme: SystemThemeSnapshot,
     applied_theme: AppliedTheme,
@@ -127,6 +140,12 @@ impl SyncBearGui {
             .to_string();
 
         let runner = spawn_runner(cfg.clone(), cc.egui_ctx.clone());
+        // File-manager plugins ask this service for the state of each file.
+        let status_server = status_server::start(
+            &cfg_path,
+            Arc::clone(&runner.shared_cfg),
+            runner.status_rx.clone(),
+        );
         let (tray_tx, tray_rx) = mpsc::channel();
         let tray_handle = spawn_tray(tray_tx, cc.egui_ctx.clone());
         let (instance_rx, instance_guard) = match single_instance::start_listener(cc.egui_ctx.clone()) {
@@ -147,7 +166,7 @@ impl SyncBearGui {
                 .load_texture("syncbear-state-error", img, egui::TextureOptions::LINEAR)
         });
 
-        Self {
+        let mut app = Self {
             db_input: cfg.db_path.to_string_lossy().to_string(),
             pool_mb_input: cfg.ram_budget.max_buffer_pool_mb.to_string(),
             workers_input: cfg.ram_budget.max_concurrent_transfers.to_string(),
@@ -202,6 +221,7 @@ impl SyncBearGui {
             error_badge,
             instance_rx,
             _instance_guard: instance_guard,
+            _status_server: status_server,
             dialog_tx,
             dialog_rx,
             logo_texture,
@@ -209,8 +229,29 @@ impl SyncBearGui {
             applied_theme,
             accounts: Vec::new(),
             accounts_cfg_rev: u64::MAX,
+            update_rx: None,
+            update_state: UpdateState::Idle,
             cfg_rev: 0,
+        };
+        if app.cfg.check_for_updates {
+            app.start_update_check(cc.egui_ctx.clone());
         }
+        app
+    }
+
+    /// Ask GitHub for the newest release in the background, so the window
+    /// never waits. A second call replaces the first.
+    fn start_update_check(&mut self, ctx: egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        self.update_state = UpdateState::Checking;
+        std::thread::spawn(move || {
+            // Let the window draw before the first network use.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let result = update_check::check_latest();
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
     }
 
     fn build_wizard_target(&self) -> Endpoint {
@@ -1472,6 +1513,73 @@ impl SyncBearGui {
                 .color(self.applied_theme.muted_text),
             );
         });
+
+        ui.add_space(10.0);
+        card.show(ui, |ui| {
+            ui.strong("Updates");
+            ui.add_space(4.0);
+            let mut enabled = self.cfg.check_for_updates;
+            if ui
+                .checkbox(&mut enabled, "Check for a newer release when SyncBear starts")
+                .changed()
+            {
+                self.cfg.check_for_updates = enabled;
+                self.save_config();
+                if enabled {
+                    self.start_update_check(ui.ctx().clone());
+                }
+            }
+            ui.label(
+                egui::RichText::new(
+                    "The check asks github.com for the newest release and sends nothing else. Turn it off and the app makes no network request.",
+                )
+                .small()
+                .color(self.applied_theme.muted_text),
+            );
+            match update_check::current_version() {
+                Some(version) => ui.label(format!("This build: {version}")),
+                None => ui.label("This build carries no version tag, so it cannot tell if it is old."),
+            };
+            ui.horizontal(|ui| {
+                if ui.button("Check now").clicked() {
+                    self.start_update_check(ui.ctx().clone());
+                }
+                match &self.update_state {
+                    UpdateState::Idle => {
+                        ui.label(
+                            egui::RichText::new("Not checked yet.")
+                                .small()
+                                .color(self.applied_theme.muted_text),
+                        );
+                    }
+                    UpdateState::Checking => {
+                        ui.label(
+                            egui::RichText::new("Checking...")
+                                .small()
+                                .color(self.applied_theme.muted_text),
+                        );
+                    }
+                    UpdateState::Failed(err) => {
+                        ui.label(
+                            egui::RichText::new(format!("Check failed: {err}"))
+                                .small()
+                                .color(self.applied_theme.warning),
+                        );
+                    }
+                    UpdateState::Done(info) => {
+                        let color = if info.newer_available == Some(true) {
+                            self.applied_theme.accent
+                        } else {
+                            self.applied_theme.muted_text
+                        };
+                        ui.label(egui::RichText::new(info.summary()).color(color));
+                        if ui.button("Open release page").clicked() {
+                            update_check::open_release_page(&info.release_url);
+                        }
+                    }
+                }
+            });
+        });
     }
 
     fn draw_activity_tab(&mut self, ui: &mut egui::Ui, snapshot: &RunnerSnapshot) {
@@ -2459,6 +2567,21 @@ impl eframe::App for SyncBearGui {
                 }
                 DialogTarget::SettingsDbPath => {
                     self.db_input = res.path.to_string_lossy().to_string();
+                }
+            }
+        }
+
+        if let Some(rx) = self.update_rx.take() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.update_state = match result {
+                        Ok(info) => UpdateState::Done(info),
+                        Err(err) => UpdateState::Failed(err),
+                    };
+                }
+                Err(mpsc::TryRecvError::Empty) => self.update_rx = Some(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_state = UpdateState::Failed("the check stopped".into())
                 }
             }
         }

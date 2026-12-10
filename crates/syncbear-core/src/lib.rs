@@ -1,9 +1,11 @@
 pub mod conflicts;
 pub mod credentials;
 pub mod engine;
+pub mod filestatus;
 pub mod providers;
 pub mod timeparse;
 pub mod trash;
+pub mod update_check;
 pub mod watcher;
 
 pub use conflicts::{
@@ -591,6 +593,10 @@ pub struct AppConfig {
     pub use_xwayland_for_tray: bool,
     #[serde(default)]
     pub delete_guard: DeleteGuardConfig,
+    /// Ask GitHub for a newer release when the app starts. Off means the app
+    /// sends nothing.
+    #[serde(default = "default_true")]
+    pub check_for_updates: bool,
     pub ram_budget: RamBudget,
     pub pairs: Vec<SyncPair>,
 }
@@ -609,6 +615,7 @@ impl Default for AppConfig {
             notifications_enabled: true,
             use_xwayland_for_tray: false,
             delete_guard: DeleteGuardConfig::default(),
+            check_for_updates: true,
             ram_budget: RamBudget::default(),
             pairs: Vec::new(),
         }
@@ -766,6 +773,42 @@ pub fn record_local_file_state(
         params![pair_id, rel_path, size, mtime],
     )?;
     Ok(())
+}
+
+/// The state of one synced file from the state database, if it is known.
+pub fn file_state_status(
+    conn: &Connection,
+    pair_id: &str,
+    rel_path: &str,
+) -> Result<Option<String>> {
+    let mut stmt = conn
+        .prepare("SELECT status FROM file_states WHERE pair_id = ?1 AND rel_path = ?2")?;
+    let mut rows = stmt.query(params![pair_id, rel_path])?;
+    Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
+}
+
+/// The state of a whole folder: `pending` if any file under it is not synced.
+pub fn folder_state_status(
+    conn: &Connection,
+    pair_id: &str,
+    rel_prefix: &str,
+) -> Result<Option<String>> {
+    let escaped = rel_prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    let like = format!("{escaped}%");
+    let mut stmt = conn.prepare(
+        "SELECT COUNT(*), SUM(CASE WHEN status = 'synced' THEN 0 ELSE 1 END)
+         FROM file_states WHERE pair_id = ?1 AND rel_path LIKE ?2 ESCAPE '\\'",
+    )?;
+    let (total, unsynced): (i64, i64) = stmt.query_row(params![pair_id, like], |row| {
+        Ok((row.get(0)?, row.get::<_, Option<i64>>(1)?.unwrap_or(0)))
+    })?;
+    Ok(if total == 0 {
+        None
+    } else if unsynced > 0 {
+        Some("pending".to_string())
+    } else {
+        Some("synced".to_string())
+    })
 }
 
 pub fn load_pair_file_states(

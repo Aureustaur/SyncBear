@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-10
+
 ### Added
 
+- **Optional update check:** Settings has a new **Updates** card. When it is on, the app asks the GitHub releases page once at launch for the newest release. It shows the version of this build, says whether a newer one is available, and has **Open release page** and **Check now** buttons. Turn the box off and the app sends nothing. A build from a plain `cargo build` has no version tag, so it shows the newest release without a compare. The release workflow now bakes the tag into the build.
+- **Badges in the Linux packages:** the `.deb`, `.rpm` and Arch packages now ship the Dolphin plugin, the badge icons and the Nemo, GNOME Files and Caja extensions, so a normal install shows the badges without any script. The plugin goes to the folder Qt reads on each format, and a small post-install step refreshes the icon cache. The release workflow builds the plugin in a Debian container, because the CI image has no KDE Frameworks 6 packages.
+- **Status icons in Nemo, GNOME Files and Caja:** the same badges now work in three more file managers. Run `scripts/install-filemanager-emblems.sh`; it writes only to your home folder and needs no admin rights. It copies an extension only for the file managers you have. Thunar has no emblem support for plugins, so it is not covered.
+- **Status icons in Dolphin:** a small KDE plugin now draws a badge on each file and folder in Dolphin. A green check means synced, a blue clock means waiting, blue arrows mean moving now, an orange mark means a conflict, a red cross means the pair failed, and a grey minus means an ignored file. Dolphin asks the app in the background, so the window never waits. Install it with `sudo scripts/install-dolphin-overlay.sh`. The script needs admin rights, because Dolphin reads overlay plugins only from Qt's plugin folder. It checks at the end that Dolphin will find the new copy.
+- **File status for desktop badges (first step):** the app now answers a question about any file or folder in a pair: synced, pending, syncing, conflict, ignored or unknown. The answer comes on a private loopback port with a random token, so only your user can ask it. `syncbear state <path>` prints the answer, and the file-manager plugins that draw the little status icons use the same service.
 - **Linux packages in the release:** the release workflow now builds a `.deb`, an `.rpm` and an Arch `.pkg.tar.zst` with nFPM, and attaches each one plus a checksum to the release, so Linux users can install without building.
 - **Sync feedback per pair:** every pair card now shows a progress bar and a line of text. While a pair syncs, it shows the percent, files done, bytes done and the current file. When it is done, it shows the full bar, the file count, the size and the time of the last run.
 - **Speed and time left:** while a pair syncs, its bar shows the speed and the time left, for example `38% — 768.0 KB of 2.0 MB • 128.0 KB/s • 10 s left — big.bin`. The byte count now grows during a large file, not only when the file finishes. When the bytes stop for a moment, the time left goes away at once and the speed fades to zero over the next few seconds, so the bar does not promise a finish that is not coming.
@@ -22,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The header logo has no dark box:** the logo art now has a transparent background, so the bear and the SyncBear wordmark sit on the header colour instead of on a dark rectangle.
 - **The app-launch sync no longer waits on startup work:** the runner now builds the file watcher and the conflict scan in the background. On a big folder those steps took many seconds, so the card sat on **Starting** long after the app opened, before any sync began.
 - **A slow scan no longer looks frozen:** while a pair scans and there is no file progress yet, the bar counts the seconds and shows what the scan has looked at so far, for example `Scanning for changes… 7 s • 1234 files • 5.0 MB`. The footer also names the pair that just started, so the app-launch text does not stay on screen for the whole run.
 - **The pair wizard no longer freezes on a locked keyring:** the wizard now sends the secret to a worker thread, the same way the Accounts card does it. A locked or slow keyring waits there, not on the window, and the footer reports the result.

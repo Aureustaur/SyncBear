@@ -29,6 +29,11 @@ enum Commands {
     },
     /// Show runner RAM budget, active pairs, and database locations
     Status,
+    /// Show the sync state of one file or folder (asks the running app)
+    State {
+        /// Path to a file or folder inside a sync pair
+        path: PathBuf,
+    },
     /// Manage configured sync pairs
     Pair {
         #[command(subcommand)]
@@ -448,6 +453,13 @@ fn main() {
 
     match cli.command {
         Commands::Wizard { advanced } => run_wizard(advanced),
+        Commands::State { path } => match syncbear_core::filestatus::query(&cfg_path, &path) {
+            Ok(state) => println!("{}", state.as_str()),
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        },
         Commands::Status => {
             println!("Config: {}", cfg_path.display());
             println!("SQLite DB: {}", cfg.db_path.display());

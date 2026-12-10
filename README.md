@@ -90,6 +90,22 @@ Download the file from the [**Releases**](https://github.com/Aureustaur/SyncBear
 
 Keep one version of each file in the download folder, because each command needs one match. Each asset has a `.sha256` file next to it. To check the download, run `sha256sum -c ./*.sha256` in the folder that holds the files. The packages install `/usr/bin/syncbear`, `/usr/bin/syncbear-gui`, the app launcher and the icon.
 
+### File Manager Badges (Linux)
+
+The release packages already contain the Dolphin plugin, the badge icons, and the Nemo, GNOME Files (Nautilus) and Caja extensions. Restart the file manager after the install. It reads these files only when it starts.
+
+From a source build, install them by hand:
+
+```bash
+# Dolphin plugin and the badge icons (needs admin rights)
+sudo ./scripts/install-dolphin-overlay.sh
+
+# Nemo, GNOME Files and Caja emblems (no admin rights)
+./scripts/install-filemanager-emblems.sh
+```
+
+The scripts show a note when they cannot find a file manager. Thunar cannot show these badges, because it has no emblem support for plugins.
+
 ### Local Install & Build Auto-Sync (Arch / CachyOS)
 
 ```bash
