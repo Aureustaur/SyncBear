@@ -14,7 +14,8 @@ use dialogs::{
 
 use eframe::egui;
 use runner::{
-    spawn_runner, PairRunState, PairRuntimeStatus, RunnerCommand, RunnerHandle, RunnerSnapshot,
+    spawn_runner, PairRate, PairRunState, PairRuntimeStatus, RunnerCommand, RunnerHandle,
+    RunnerSnapshot,
 };
 use selective::{
     format_bytes, has_excluded_descendant, is_node_checked, toggle_node_selection, ItemPresence,
@@ -2783,7 +2784,7 @@ fn pair_feedback(
     state: PairRunState,
     prog: Option<&SyncProgress>,
     status: &PairRuntimeStatus,
-    rate: Option<f64>,
+    rate: Option<PairRate>,
 ) -> PairFeedback {
     match state {
         PairRunState::Syncing => {
@@ -2815,11 +2816,14 @@ fn pair_feedback(
                     format_bytes(prog.bytes_total as i64)
                 ));
             }
-            // Below half a KB/s the estimate is noise, so leave it out.
-            if let Some(rate) = rate.filter(|r| *r >= 512.0) {
-                text.push_str(&format!(" • {}/s", format_bytes(rate as i64)));
-                if prog.bytes_total > prog.bytes_done {
-                    let left = (prog.bytes_total - prog.bytes_done) as f64 / rate;
+            if let Some(rate) = rate.filter(|r| r.bytes_per_sec >= 1.0) {
+                text.push_str(&format!(
+                    " • {}/s",
+                    format_bytes(rate.bytes_per_sec as i64)
+                ));
+                // Only a moving pair can say when it will be done.
+                if rate.moving && prog.bytes_total > prog.bytes_done {
+                    let left = (prog.bytes_total - prog.bytes_done) as f64 / rate.bytes_per_sec;
                     text.push_str(&format!(" • {} left", format_eta(left)));
                 }
             }
@@ -2998,12 +3002,38 @@ mod status_tests {
             PairRunState::Syncing,
             Some(&prog),
             &status(PairRunState::Syncing),
-            Some(500_000.0),
+            Some(PairRate {
+                bytes_per_sec: 500_000.0,
+                moving: true,
+            }),
         );
         assert!((feedback.frac - 0.25).abs() < f32::EPSILON);
         // 500_000 B/s shows as 488.3 KB/s, and 3 MB left at that rate is 6 s.
         assert!(feedback.text.contains("488.3 KB/s"), "{}", feedback.text);
         assert!(feedback.text.contains("6 s left"), "{}", feedback.text);
+    }
+
+    #[test]
+    fn stalled_pair_hides_the_time_left() {
+        let prog = SyncProgress {
+            pair_id: "a".into(),
+            current_file: "big.bin".into(),
+            files_done: 0,
+            files_total: 1,
+            bytes_done: 1_000_000,
+            bytes_total: 4_000_000,
+        };
+        let feedback = pair_feedback(
+            PairRunState::Syncing,
+            Some(&prog),
+            &status(PairRunState::Syncing),
+            Some(PairRate {
+                bytes_per_sec: 64_000.0,
+                moving: false,
+            }),
+        );
+        assert!(feedback.text.contains("62.5 KB/s"), "{}", feedback.text);
+        assert!(!feedback.text.contains("left"), "{}", feedback.text);
     }
 
     #[test]

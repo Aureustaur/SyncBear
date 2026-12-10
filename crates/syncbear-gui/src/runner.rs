@@ -86,14 +86,85 @@ pub struct PreviewState {
     pub result: Option<Result<SyncPlanPreview, String>>,
 }
 
+/// Speed shown on a running pair's bar.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PairRate {
+    /// Smoothed bytes per second.
+    pub bytes_per_sec: f64,
+    /// True when bytes moved since the previous sample.
+    pub moving: bool,
+}
+
+/// Turns the pool byte counter into a speed that drops to zero on a stall.
+struct RateTracker {
+    last_seen: u64,
+    last_move_at: Instant,
+    smoothed: f64,
+    fade_from: f64,
+}
+
+impl RateTracker {
+    /// Seconds without bytes before the speed starts to drop.
+    const STALL_GRACE: f64 = 2.0;
+    /// Seconds the speed takes to reach zero after the grace time.
+    const STALL_FADE: f64 = 2.0;
+
+    fn new(now: Instant) -> Self {
+        Self {
+            last_seen: 0,
+            last_move_at: now,
+            smoothed: 0.0,
+            fade_from: 0.0,
+        }
+    }
+
+    fn update(&mut self, live: u64, now: Instant) -> PairRate {
+        let since_move = now.duration_since(self.last_move_at).as_secs_f64();
+        if live > self.last_seen {
+            let was_stalled = since_move >= Self::STALL_GRACE;
+            // Very close samples would read as a spike, so skip them and count
+            // their bytes on the next tick.
+            if since_move >= 0.2 && !was_stalled {
+                let instant = live.saturating_sub(self.last_seen) as f64 / since_move;
+                self.smoothed = if self.smoothed <= 0.0 {
+                    instant
+                } else {
+                    self.smoothed * 0.6 + instant * 0.4
+                };
+            }
+            self.last_seen = live;
+            self.last_move_at = now;
+            self.fade_from = 0.0;
+            return PairRate {
+                bytes_per_sec: self.smoothed,
+                moving: true,
+            };
+        }
+        if since_move >= Self::STALL_GRACE {
+            if self.fade_from <= 0.0 {
+                self.fade_from = self.smoothed;
+            }
+            let part = (since_move - Self::STALL_GRACE) / Self::STALL_FADE;
+            self.smoothed = self.fade_from * (1.0 - part).max(0.0);
+            if part >= 1.0 {
+                self.fade_from = 0.0;
+            }
+        }
+        PairRate {
+            bytes_per_sec: self.smoothed,
+            moving: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RunnerSnapshot {
     pub global_paused: bool,
     pub syncing_all: bool,
     pub pair_statuses: HashMap<String, PairRuntimeStatus>,
     pub active_progress: HashMap<String, SyncProgress>,
-    /// Live transfer speed in bytes per second, per running pair.
-    pub pair_rates: HashMap<String, f64>,
+    /// Live transfer speed and stall flag, per running pair.
+    pub pair_rates: HashMap<String, PairRate>,
     pub activity_log: VecDeque<ActivityEntry>,
     pub last_global_msg: String,
     pub test_connection_result: Option<Result<String, String>>,
@@ -1136,28 +1207,13 @@ async fn execute_pair_with_status(
     let pair_id_rate = pair.id.clone();
     let rate_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(500));
-        let mut last_bytes = 0u64;
-        let mut last_at = Instant::now();
-        let mut smoothed: f64 = 0.0;
+        let mut tracker = RateTracker::new(Instant::now());
         loop {
             tick.tick().await;
             let live = pool_live.live_bytes();
-            let now = Instant::now();
-            let dt = now.duration_since(last_at).as_secs_f64();
-            // Only measure when bytes moved, so the speed does not flicker to
-            // zero between two chunks and back.
-            if live > last_bytes && dt >= 0.2 {
-                let instant = live.saturating_sub(last_bytes) as f64 / dt;
-                smoothed = if smoothed <= 0.0 {
-                    instant
-                } else {
-                    smoothed * 0.6 + instant * 0.4
-                };
-                last_bytes = live;
-                last_at = now;
-            }
+            let rate = tracker.update(live, Instant::now());
             status_tx_rate.send_modify(|s| {
-                s.pair_rates.insert(pair_id_rate.clone(), smoothed);
+                s.pair_rates.insert(pair_id_rate.clone(), rate);
                 if let Some(p) = s.active_progress.get_mut(&pair_id_rate) {
                     p.bytes_done = live;
                 }
@@ -1337,6 +1393,61 @@ fn status_from_report(r: &SyncReport) -> PairRuntimeStatus {
             r.conflicts,
             r.bytes_transferred
         ),
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn at(base: Instant, ms: u64) -> Instant {
+        base + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn speed_holds_a_moment_then_fades_to_zero() {
+        let base = Instant::now();
+        let mut tracker = RateTracker::new(base);
+
+        // Nothing moved yet, so there is no speed.
+        let idle = tracker.update(0, at(base, 500));
+        assert_eq!(idle.bytes_per_sec, 0.0);
+        assert!(!idle.moving);
+
+        // 64 KiB in one second.
+        let moving = tracker.update(64 * 1024, at(base, 1000));
+        assert!(moving.moving);
+        assert!((moving.bytes_per_sec - 65_536.0).abs() < 1.0, "{moving:?}");
+
+        // Half a second with no bytes: the time left is no longer true.
+        let stalled = tracker.update(64 * 1024, at(base, 1500));
+        assert!(!stalled.moving);
+        assert_eq!(stalled.bytes_per_sec, moving.bytes_per_sec);
+
+        // At the end of the grace time the speed is still there.
+        let late = tracker.update(64 * 1024, at(base, 3000));
+        assert!(late.bytes_per_sec > 65_000.0, "{late:?}");
+
+        // Then it drops by half and reaches zero.
+        let half = tracker.update(64 * 1024, at(base, 4000));
+        assert!((half.bytes_per_sec - 32_768.0).abs() < 32.0, "{half:?}");
+        let gone = tracker.update(64 * 1024, at(base, 5000));
+        assert_eq!(gone.bytes_per_sec, 0.0);
+    }
+
+    #[test]
+    fn speed_returns_when_bytes_move_again() {
+        let base = Instant::now();
+        let mut tracker = RateTracker::new(base);
+        tracker.update(64 * 1024, at(base, 1000));
+        tracker.update(64 * 1024, at(base, 5000));
+        assert_eq!(tracker.update(64 * 1024, at(base, 5000)).bytes_per_sec, 0.0);
+
+        let again = tracker.update(128 * 1024, at(base, 6000));
+        assert!(again.moving);
+        let measured = tracker.update(192 * 1024, at(base, 7000));
+        assert!(measured.bytes_per_sec > 60_000.0, "{measured:?}");
     }
 }
 
