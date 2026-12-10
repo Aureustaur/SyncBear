@@ -112,7 +112,7 @@ jobs:
           docker run --rm -v "$PWD:/src" -w /src debian:trixie bash -eu -c '
             apt-get update -qq
             apt-get install -y --no-install-recommends \
-              cmake g++ extra-cmake-modules \
+              cmake g++ make extra-cmake-modules \
               libkf6kio-dev libkf6coreaddons-dev qt6-base-dev
             cmake -S packaging/kde-overlay-plugin -B /tmp/kde-build \
               -DCMAKE_BUILD_TYPE=Release
