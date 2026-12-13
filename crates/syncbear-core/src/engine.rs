@@ -323,6 +323,7 @@ pub async fn run_sync_pair_async_with_scan(
     }
 
     let move_to_trash = guard.policy == DeletePolicy::MoveToTrash;
+    crate::memory_trace("sync: before exec");
     let (executed, op_errors) = execute_transfer_ops(
         &pair.id,
         transfer_ops,
@@ -444,6 +445,7 @@ pub async fn run_sync_pair_async_with_scan(
     })
     .await
     .map_err(|e| format!("DB write task panicked: {e}"))??;
+    crate::memory_trace("sync: after db write");
 
     if !op_errors.is_empty() {
         for err in &op_errors {
@@ -474,6 +476,7 @@ pub async fn run_sync_pair_async_with_scan(
         skipped = report.skipped,
         "Unified sync run complete"
     );
+    crate::memory_trace("sync: end");
 
     Ok(report)
 }
@@ -723,6 +726,7 @@ async fn plan_pair_ops(
         ..Default::default()
     };
 
+    crate::memory_trace("scan: start");
     // Keep the remote folder listings, so the next scan reads only the folders
     // that changed since this one. A local endpoint ignores the cache, and a
     // read-only preview does not touch the state database.
@@ -762,6 +766,7 @@ async fn plan_pair_ops(
         dst_driver.list_files(&effective_ignores, scan)
     )?;
 
+    crate::memory_trace("scan: after listings");
     let src_map: HashMap<String, FileEntry> = src_vec
         .into_iter()
         .map(|e| (e.rel_path.clone(), e))
@@ -771,6 +776,7 @@ async fn plan_pair_ops(
         .map(|e| (e.rel_path.clone(), e))
         .collect();
 
+    crate::memory_trace("scan: after maps");
     let db_path_c = db_path.to_path_buf();
     let pair_id_c = pair.id.clone();
     let baselines = tokio::task::spawn_blocking(move || {
@@ -783,24 +789,30 @@ async fn plan_pair_ops(
     .await
     .map_err(|e| format!("DB task panicked: {e}"))??;
 
-    let mut all_paths = BTreeSet::new();
-    all_paths.extend(src_map.keys().cloned());
-    all_paths.extend(dst_map.keys().cloned());
-    all_paths.extend(baselines.keys().cloned());
+    crate::memory_trace("scan: after baselines");
+    // Borrow the keys of the three maps. A large tree holds hundreds of
+    // thousands of paths, and copying them all cost a second full copy.
+    let mut all_paths: BTreeSet<&str> = BTreeSet::new();
+    all_paths.extend(src_map.keys().map(String::as_str));
+    all_paths.extend(dst_map.keys().map(String::as_str));
+    all_paths.extend(baselines.keys().map(String::as_str));
+    crate::memory_trace("scan: after path set");
 
     let now = now_epoch_secs();
     let mut ops = Vec::new();
 
     for rel in all_paths {
-        if is_path_excluded(&rel, &pair.excluded_paths) {
-            if baselines.contains_key(&rel) {
-                ops.push(EngineOp::PruneBaseline { rel_path: rel });
+        if is_path_excluded(rel, &pair.excluded_paths) {
+            if baselines.contains_key(rel) {
+                ops.push(EngineOp::PruneBaseline {
+                    rel_path: rel.to_string(),
+                });
             }
             continue;
         }
-        let src = src_map.get(&rel);
-        let dst = dst_map.get(&rel);
-        let base = baselines.get(&rel).and_then(baseline_synced);
+        let src = src_map.get(rel);
+        let dst = dst_map.get(rel);
+        let base = baselines.get(rel).and_then(baseline_synced);
 
         match (src, dst, base) {
             (Some(s), Some(d), b_opt) => {
@@ -811,7 +823,7 @@ async fn plan_pair_ops(
                     });
                     if needs_refresh {
                         ops.push(EngineOp::RefreshBaseline {
-                            rel_path: rel,
+                            rel_path: rel.to_string(),
                             local_size: s.size,
                             local_mtime: s.mtime_ms / 1000,
                             remote_size: d.size,
@@ -824,7 +836,7 @@ async fn plan_pair_ops(
 
                 match (pair.direction, b_opt) {
                     (SyncDirection::UploadOnly, _) => ops.push(EngineOp::Upload {
-                        rel_path: rel,
+                        rel_path: rel.to_string(),
                         src_entry: s.clone(),
                         dst_existing: Some(d.clone()),
                     }),
@@ -833,14 +845,14 @@ async fn plan_pair_ops(
                         let d_mod = !matches_dst_baseline(d, b);
                         if d_mod && !s_mod {
                             ops.push(EngineOp::Download {
-                                rel_path: rel,
+                                rel_path: rel.to_string(),
                                 dst_entry: d.clone(),
                                 src_existing: Some(s.clone()),
                             });
                         } else if d_mod && s_mod {
-                            let conflict_rel = conflict_rel_for(&rel, now);
+                            let conflict_rel = conflict_rel_for(rel, now);
                             ops.push(EngineOp::ConflictCopyAndSync {
-                                rel_path: rel,
+                                rel_path: rel.to_string(),
                                 winner_is_src: false,
                                 src_entry: s.clone(),
                                 dst_entry: d.clone(),
@@ -851,9 +863,9 @@ async fn plan_pair_ops(
                         }
                     }
                     (SyncDirection::DownloadOnly, None) => {
-                        let conflict_rel = conflict_rel_for(&rel, now);
+                        let conflict_rel = conflict_rel_for(rel, now);
                         ops.push(EngineOp::ConflictCopyAndSync {
-                            rel_path: rel,
+                            rel_path: rel.to_string(),
                             winner_is_src: false,
                             src_entry: s.clone(),
                             dst_entry: d.clone(),
@@ -865,19 +877,19 @@ async fn plan_pair_ops(
                         let d_mod = !matches_dst_baseline(d, b);
                         match (s_mod, d_mod) {
                             (true, false) => ops.push(EngineOp::Upload {
-                                rel_path: rel,
+                                rel_path: rel.to_string(),
                                 src_entry: s.clone(),
                                 dst_existing: Some(d.clone()),
                             }),
                             (false, true) => ops.push(EngineOp::Download {
-                                rel_path: rel,
+                                rel_path: rel.to_string(),
                                 dst_entry: d.clone(),
                                 src_existing: Some(s.clone()),
                             }),
                             (true, true) => {
-                                let conflict_rel = conflict_rel_for(&rel, now);
+                                let conflict_rel = conflict_rel_for(rel, now);
                                 ops.push(EngineOp::ConflictCopyAndSync {
-                                    rel_path: rel,
+                                    rel_path: rel.to_string(),
                                     winner_is_src: s.mtime_ms >= d.mtime_ms,
                                     src_entry: s.clone(),
                                     dst_entry: d.clone(),
@@ -888,9 +900,9 @@ async fn plan_pair_ops(
                         }
                     }
                     (SyncDirection::Bidirectional, None) => {
-                        let conflict_rel = conflict_rel_for(&rel, now);
+                        let conflict_rel = conflict_rel_for(rel, now);
                         ops.push(EngineOp::ConflictCopyAndSync {
-                            rel_path: rel,
+                            rel_path: rel.to_string(),
                             winner_is_src: s.mtime_ms >= d.mtime_ms,
                             src_entry: s.clone(),
                             dst_entry: d.clone(),
@@ -903,20 +915,20 @@ async fn plan_pair_ops(
                 let s_mod = !matches_src_baseline(s, b);
                 match pair.direction {
                     SyncDirection::UploadOnly => ops.push(EngineOp::Upload {
-                        rel_path: rel,
+                        rel_path: rel.to_string(),
                         src_entry: s.clone(),
                         dst_existing: None,
                     }),
                     SyncDirection::Bidirectional => {
                         if s_mod {
                             ops.push(EngineOp::Upload {
-                                rel_path: rel,
+                                rel_path: rel.to_string(),
                                 src_entry: s.clone(),
                                 dst_existing: None,
                             });
                         } else {
                             ops.push(EngineOp::DeleteLocal {
-                                rel_path: rel,
+                                rel_path: rel.to_string(),
                                 existing: s.clone(),
                             });
                         }
@@ -924,7 +936,7 @@ async fn plan_pair_ops(
                     SyncDirection::DownloadOnly => {
                         if !s_mod {
                             ops.push(EngineOp::DeleteLocal {
-                                rel_path: rel,
+                                rel_path: rel.to_string(),
                                 existing: s.clone(),
                             });
                         } else {
@@ -939,7 +951,7 @@ async fn plan_pair_ops(
             (Some(s), None, None) => match pair.direction {
                 SyncDirection::Bidirectional | SyncDirection::UploadOnly => {
                     ops.push(EngineOp::Upload {
-                        rel_path: rel,
+                        rel_path: rel.to_string(),
                         src_entry: s.clone(),
                         dst_existing: None,
                     });
@@ -950,20 +962,20 @@ async fn plan_pair_ops(
                 let d_mod = !matches_dst_baseline(d, b);
                 match pair.direction {
                     SyncDirection::DownloadOnly => ops.push(EngineOp::Download {
-                        rel_path: rel,
+                        rel_path: rel.to_string(),
                         dst_entry: d.clone(),
                         src_existing: None,
                     }),
                     SyncDirection::Bidirectional => {
                         if d_mod {
                             ops.push(EngineOp::Download {
-                                rel_path: rel,
+                                rel_path: rel.to_string(),
                                 dst_entry: d.clone(),
                                 src_existing: None,
                             });
                         } else {
                             ops.push(EngineOp::DeleteRemote {
-                                rel_path: rel,
+                                rel_path: rel.to_string(),
                                 existing: d.clone(),
                             });
                         }
@@ -971,7 +983,7 @@ async fn plan_pair_ops(
                     SyncDirection::UploadOnly => {
                         if !d_mod {
                             ops.push(EngineOp::DeleteRemote {
-                                rel_path: rel,
+                                rel_path: rel.to_string(),
                                 existing: d.clone(),
                             });
                         } else {
@@ -986,7 +998,7 @@ async fn plan_pair_ops(
             (None, Some(d), None) => match pair.direction {
                 SyncDirection::Bidirectional | SyncDirection::DownloadOnly => {
                     ops.push(EngineOp::Download {
-                        rel_path: rel,
+                        rel_path: rel.to_string(),
                         dst_entry: d.clone(),
                         src_existing: None,
                     });
@@ -994,8 +1006,10 @@ async fn plan_pair_ops(
                 SyncDirection::UploadOnly => report.skipped += 1,
             },
             (None, None, _) => {
-                if baselines.contains_key(&rel) {
-                    ops.push(EngineOp::PruneBaseline { rel_path: rel });
+                if baselines.contains_key(rel) {
+                    ops.push(EngineOp::PruneBaseline {
+                        rel_path: rel.to_string(),
+                    });
                 }
             }
         }
@@ -1012,6 +1026,7 @@ async fn plan_pair_ops(
         }
     }
 
+    crate::memory_trace("scan: after plan");
     Ok(PlannedPair {
         src_driver,
         dst_driver,

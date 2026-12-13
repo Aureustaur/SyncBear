@@ -10,8 +10,8 @@ pub mod update_check;
 pub mod watcher;
 
 pub use conflicts::{
-    parse_conflict_filename, resolve_conflict, scan_pair_conflicts, ConflictRecord,
-    ConflictResolution,
+    parse_conflict_filename, resolve_conflict, scan_pair_conflicts,
+    ConflictRecord, ConflictResolution,
 };
 
 pub use engine::{
@@ -541,6 +541,18 @@ fn default_true() -> bool {
     true
 }
 
+fn default_memory_soft_mb() -> u64 {
+    recommended_memory_cap().0
+}
+
+fn default_memory_hard_mb() -> u64 {
+    recommended_memory_cap().1
+}
+
+fn default_memory_swap_mb() -> u64 {
+    recommended_memory_cap().2
+}
+
 fn default_bulk_delete_limit() -> usize {
     25
 }
@@ -598,6 +610,17 @@ pub struct AppConfig {
     /// sends nothing.
     #[serde(default = "default_true")]
     pub check_for_updates: bool,
+    /// Soft memory cap for the whole app, in MB. Above this the kernel makes
+    /// the app give memory back before it grows further.
+    #[serde(default = "default_memory_soft_mb")]
+    pub memory_soft_limit_mb: u64,
+    /// Hard memory cap for the whole app, in MB. The app is stopped if it tries
+    /// to grow past this, so other programs keep their memory.
+    #[serde(default = "default_memory_hard_mb")]
+    pub memory_hard_limit_mb: u64,
+    /// How much swap the app may use, in MB. 0 means it may not swap at all.
+    #[serde(default = "default_memory_swap_mb")]
+    pub memory_swap_limit_mb: u64,
     pub ram_budget: RamBudget,
     pub pairs: Vec<SyncPair>,
 }
@@ -617,6 +640,9 @@ impl Default for AppConfig {
             use_xwayland_for_tray: false,
             delete_guard: DeleteGuardConfig::default(),
             check_for_updates: true,
+            memory_soft_limit_mb: default_memory_soft_mb(),
+            memory_hard_limit_mb: default_memory_hard_mb(),
+            memory_swap_limit_mb: default_memory_swap_mb(),
             ram_budget: RamBudget::default(),
             pairs: Vec::new(),
         }
@@ -1062,6 +1088,269 @@ pub fn is_autostart_installed() -> bool {
     systemd_unit_path().exists()
 }
 
+/// Smallest soft cap a user may pick, in MB.
+pub const MEMORY_SOFT_FLOOR_MB: u64 = 512;
+
+/// Largest cap a user may pick, in MB. A bigger one stops protecting the machine.
+pub const MEMORY_HARD_CEILING_MB: u64 = 16384;
+
+/// The cap that fits a full scan with room to spare: (soft MB, hard MB, swap MB).
+///
+/// A scan of a folder with 780,000 files peaked near 1,700 MB. The soft limit
+/// sits above that, so a normal scan is not slowed for nothing. The hard limit
+/// adds half again, so a runaway scan stops before it can push other programs
+/// out of memory. One gigabyte of swap covers the quiet moments without letting
+/// the app fill the swap of the machine. All three sit far below the 30 GB this
+/// machine has.
+pub fn recommended_memory_cap() -> (u64, u64, u64) {
+    (2048, 3072, 1024)
+}
+
+/// Check the three memory limits before they are used.
+pub fn validate_memory_cap(
+    soft_mb: u64,
+    hard_mb: u64,
+    swap_mb: u64,
+) -> std::result::Result<(), String> {
+    if soft_mb < MEMORY_SOFT_FLOOR_MB || soft_mb > MEMORY_HARD_CEILING_MB {
+        return Err(format!(
+            "the soft limit must be between {MEMORY_SOFT_FLOOR_MB} and {MEMORY_HARD_CEILING_MB} MB"
+        ));
+    }
+    if hard_mb < soft_mb {
+        return Err("the hard limit must be at least the soft limit".into());
+    }
+    if hard_mb > MEMORY_HARD_CEILING_MB {
+        return Err(format!(
+            "the hard limit must be at most {MEMORY_HARD_CEILING_MB} MB"
+        ));
+    }
+    if swap_mb > MEMORY_HARD_CEILING_MB {
+        return Err(format!(
+            "the swap limit must be at most {MEMORY_HARD_CEILING_MB} MB"
+        ));
+    }
+    Ok(())
+}
+
+/// Where a new memory cap can be put.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryCapTarget {
+    /// The app runs as `syncbear.service`, so systemd owns the cap and keeps
+    /// it for the next boot.
+    Service,
+    /// The app has a memory group of its own; the cap holds until it stops.
+    OwnCgroup(PathBuf),
+    /// The app shares a memory group with other programs, so a cap would hit
+    /// them too.
+    NotPossible,
+}
+
+/// The cgroup directory of this process.
+#[cfg(target_os = "linux")]
+fn cgroup_dir() -> Option<PathBuf> {
+    let memberships = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = memberships.lines().find_map(|line| line.strip_prefix("0::"))?;
+    Some(PathBuf::from("/sys/fs/cgroup").join(rel.trim().trim_start_matches('/')))
+}
+
+/// Find out where a cap on this process can be set.
+#[cfg(target_os = "linux")]
+pub fn memory_cap_target() -> MemoryCapTarget {
+    let Some(dir) = cgroup_dir() else {
+        return MemoryCapTarget::NotPossible;
+    };
+    let name = dir.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    if name.starts_with("syncbear.service") {
+        return MemoryCapTarget::Service;
+    }
+    // A memory group of our own holds only this process, so a cap in it cannot
+    // hit another program. A shared group, such as the terminal session, can.
+    let own_pid = std::process::id().to_string();
+    let only_us = std::fs::read_to_string(dir.join("cgroup.procs"))
+        .map(|list| {
+            let pids: Vec<&str> = list.split_whitespace().collect();
+            pids == [own_pid.as_str()]
+        })
+        .unwrap_or(false);
+    if only_us {
+        MemoryCapTarget::OwnCgroup(dir)
+    } else {
+        MemoryCapTarget::NotPossible
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn memory_cap_target() -> MemoryCapTarget {
+    MemoryCapTarget::NotPossible
+}
+
+/// Write the three limits into one cgroup directory.
+#[cfg(target_os = "linux")]
+fn write_memory_limits(
+    dir: &Path,
+    soft_mb: u64,
+    hard_mb: u64,
+    swap_mb: u64,
+) -> std::result::Result<(), String> {
+    let write = |file: &str, mb: u64| -> std::result::Result<(), String> {
+        let bytes = mb.saturating_mul(1024 * 1024);
+        std::fs::write(dir.join(file), bytes.to_string())
+            .map_err(|e| format!("could not set {file}: {e}"))
+    };
+    write("memory.swap.max", swap_mb)?;
+    write("memory.high", soft_mb)?;
+    write("memory.max", hard_mb)
+}
+
+/// Set the memory cap of the running app.
+///
+/// As `syncbear.service` the cap goes through systemd, so it is live at once
+/// and stays for the next boot. In a memory group of its own the cap is written
+/// straight into that group and holds until the app stops. In a shared group
+/// nothing is changed, because the cap would also hit the other programs there.
+pub fn apply_memory_cap(
+    soft_mb: u64,
+    hard_mb: u64,
+    swap_mb: u64,
+) -> std::result::Result<String, String> {
+    validate_memory_cap(soft_mb, hard_mb, swap_mb)?;
+    match memory_cap_target() {
+        MemoryCapTarget::NotPossible => Err(
+            "SyncBear shares a memory group with other programs, so a cap here would \
+             limit them too. Start SyncBear as the syncbear service to use a cap."
+                .into(),
+        ),
+        MemoryCapTarget::OwnCgroup(dir) => {
+            #[cfg(target_os = "linux")]
+            {
+                write_memory_limits(&dir, soft_mb, hard_mb, swap_mb)?;
+                if read_memory_cap() != Some((soft_mb, hard_mb, swap_mb)) {
+                    return Err("the kernel did not keep the new cap".into());
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = &dir;
+            Ok(format!(
+                "Memory cap set to {soft_mb} MB soft, {hard_mb} MB hard and {swap_mb} MB \
+                 swap. It holds until SyncBear stops."
+            ))
+        }
+        MemoryCapTarget::Service => {
+            let soft = format!("MemoryHigh={soft_mb}M");
+            let hard = format!("MemoryMax={hard_mb}M");
+            let swap = format!("MemorySwapMax={swap_mb}M");
+            let out = std::process::Command::new("systemctl")
+                .args([
+                    "--user",
+                    "set-property",
+                    "syncbear.service",
+                    &soft,
+                    &hard,
+                    &swap,
+                ])
+                .output()
+                .map_err(|e| format!("could not run systemctl: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                let err = err.trim();
+                return Err(if err.is_empty() {
+                    "systemd did not accept the cap".to_string()
+                } else {
+                    format!("systemd did not accept the cap: {err}")
+                });
+            }
+            Ok(format!(
+                "Memory cap set to {soft_mb} MB soft, {hard_mb} MB hard and {swap_mb} MB \
+                 swap. It is saved for the next boot too."
+            ))
+        }
+    }
+}
+
+/// Read one cgroup memory limit in MB. `max` means no limit and reads as 0.
+fn parse_memory_limit_mb(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw == "max" {
+        return Some(0);
+    }
+    raw.parse::<u64>().ok().map(|bytes| bytes / (1024 * 1024))
+}
+
+/// The live memory cap of this process as `(soft MB, hard MB, swap MB)`.
+///
+/// A value of 0 means no limit, or no swap for the swap value. `None` means the
+/// limits cannot be read, for example when the program does not run on Linux.
+#[cfg(target_os = "linux")]
+pub fn read_memory_cap() -> Option<(u64, u64, u64)> {
+    let memberships = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = memberships.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let dir = PathBuf::from("/sys/fs/cgroup").join(rel.trim().trim_start_matches('/'));
+    let read = |name: &str| -> Option<u64> {
+        parse_memory_limit_mb(&std::fs::read_to_string(dir.join(name)).ok()?)
+    };
+    let soft = read("memory.high")?;
+    let hard = read("memory.max")?;
+    let swap = read("memory.swap.max")?;
+    Some((soft, hard, swap))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn read_memory_cap() -> Option<(u64, u64, u64)> {
+    None
+}
+
+/// True when this process runs inside `syncbear.service`.
+#[cfg(target_os = "linux")]
+pub fn runs_in_syncbear_service() -> bool {
+    std::fs::read_to_string("/proc/self/cgroup")
+        .map(|memberships| {
+            memberships.lines().any(|line| {
+                line.rsplit('/')
+                    .next()
+                    .is_some_and(|name| name.starts_with("syncbear.service"))
+            })
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn runs_in_syncbear_service() -> bool {
+    false
+}
+
+/// Put the saved cap on the running app when it starts.
+///
+/// It does nothing when the saved pair is out of range or already live, and
+/// when this process is not the `syncbear` service: there is no unit to set.
+pub fn apply_saved_memory_cap(
+    soft_mb: u64,
+    hard_mb: u64,
+    swap_mb: u64,
+) -> std::result::Result<(), String> {
+    if validate_memory_cap(soft_mb, hard_mb, swap_mb).is_err() {
+        return Ok(());
+    }
+    if read_memory_cap() == Some((soft_mb, hard_mb, swap_mb)) {
+        return Ok(());
+    }
+    match memory_cap_target() {
+        MemoryCapTarget::NotPossible => Ok(()),
+        MemoryCapTarget::OwnCgroup(dir) => {
+            #[cfg(target_os = "linux")]
+            {
+                write_memory_limits(&dir, soft_mb, hard_mb, swap_mb)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = &dir;
+                Ok(())
+            }
+        }
+        MemoryCapTarget::Service => apply_memory_cap(soft_mb, hard_mb, swap_mb).map(|_| ()),
+    }
+}
+
 pub fn matches_ignore(rel_path: &str, patterns: &[String]) -> bool {
     let norm_rel = normalize_rel_path(rel_path);
     let file_name = norm_rel.rsplit('/').next().unwrap_or(&norm_rel);
@@ -1100,10 +1389,42 @@ pub fn matches_ignore(rel_path: &str, patterns: &[String]) -> bool {
     false
 }
 
+/// Write this process's memory use to stderr while `SYNCBEAR_MEM_TRACE` is set.
+///
+/// One line per scan phase, so a long run shows which phase keeps the memory.
+pub fn memory_trace(label: &str) {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("SYNCBEAR_MEM_TRACE").is_some()) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return;
+        };
+        let field = |name: &str| -> u64 {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0)
+        };
+        eprintln!(
+            "[mem] {label}: rss={}kB data={}kB swap={}kB",
+            field("VmRSS:"),
+            field("VmData:"),
+            field("VmSwap:")
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = label;
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalScannedFile {
     pub rel_path: String,
-    pub abs_path: PathBuf,
     pub size: i64,
     pub mtime_secs: i64,
 }
@@ -1121,21 +1442,11 @@ pub fn collect_local_files_with_scan(
     ignores: &[String],
     scan: Option<&ScanCounter>,
 ) -> std::io::Result<HashMap<String, LocalScannedFile>> {
-    let mut vec_out = Vec::new();
+    // Fill the map as the walk goes, so the whole tree is not held in a list
+    // and then copied into the map as a second full copy.
+    let mut map = HashMap::new();
     if root.exists() {
-        collect_files_recursive(root, root, ignores, &mut vec_out, scan)?;
-    }
-    let mut map = HashMap::with_capacity(vec_out.len());
-    for (rel_path, abs_path, size, mtime_secs) in vec_out {
-        map.insert(
-            rel_path.clone(),
-            LocalScannedFile {
-                rel_path,
-                abs_path,
-                size,
-                mtime_secs,
-            },
-        );
+        collect_files_recursive(root, root, ignores, &mut map, scan)?;
     }
     Ok(map)
 }
@@ -1144,7 +1455,7 @@ fn collect_files_recursive(
     root: &Path,
     dir: &Path,
     ignores: &[String],
-    out: &mut Vec<(String, PathBuf, i64, i64)>,
+    out: &mut HashMap<String, LocalScannedFile>,
     scan: Option<&ScanCounter>,
 ) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
@@ -1171,7 +1482,17 @@ fn collect_files_recursive(
             if let Some(counter) = scan {
                 counter.add_file(meta.len() as i64);
             }
-            out.push((rel, path, meta.len() as i64, mtime));
+            // Only the relative path is kept: the absolute path is a
+            // PathBuf and its heap copy per file cost about 80 MB on a tree
+            // of 780,000 files. It is rebuilt from the root when needed.
+            out.insert(
+                rel.clone(),
+                LocalScannedFile {
+                    rel_path: rel,
+                    size: meta.len() as i64,
+                    mtime_secs: mtime,
+                },
+            );
         }
     }
     Ok(())
@@ -1222,6 +1543,31 @@ mod tests {
             max_bandwidth_kbps: 0,
         };
         assert!(too_small.validate().is_err());
+    }
+
+    #[test]
+    fn a_cgroup_memory_limit_reads_in_mb() {
+        assert_eq!(parse_memory_limit_mb("2147483648\n"), Some(2048));
+        assert_eq!(parse_memory_limit_mb("max\n"), Some(0));
+        assert_eq!(parse_memory_limit_mb("nonsense"), None);
+        // The cap reader must never panic, even outside a cgroup.
+        let _ = read_memory_cap();
+    }
+
+    #[test]
+    fn memory_cap_keeps_the_soft_limit_below_the_hard_one() {
+        let (soft, hard, swap) = recommended_memory_cap();
+        assert!(validate_memory_cap(soft, hard, swap).is_ok());
+        // The recommendation must sit above the 1,700 MB scan peak we measured.
+        assert!(soft >= 1_700);
+        assert!(hard > soft);
+        assert!(swap > 0 && swap < hard);
+        assert!(validate_memory_cap(hard, soft, swap).is_err());
+        assert!(validate_memory_cap(MEMORY_SOFT_FLOOR_MB - 1, hard, swap).is_err());
+        assert!(validate_memory_cap(soft, MEMORY_HARD_CEILING_MB + 1, swap).is_err());
+        // No swap at all is a valid choice.
+        assert!(validate_memory_cap(soft, hard, 0).is_ok());
+        assert!(validate_memory_cap(soft, hard, MEMORY_HARD_CEILING_MB + 1).is_err());
     }
 
     #[test]

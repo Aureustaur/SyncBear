@@ -943,52 +943,74 @@ async fn walk_listing<S: FolderSource + Sync>(
     let mut queue: VecDeque<(String, bool)> = VecDeque::new();
     // The root is always read, so the top level is never taken from the cache.
     queue.push_back((String::new(), false));
+    // Read several folders at the same time. One request at a time made a full
+    // tree of 155,000 folders take hours, and the scan held every entry of the
+    // tree in memory until the last folder was read.
+    const MAX_PARALLEL_DIRS: usize = 8;
 
-    while let Some((dir_rel, reuse)) = queue.pop_front() {
-        let mut saved_children = None;
-        if reuse && let Some(cache) = cache {
-            saved_children = cache.folder(cache_key, &dir_rel).map(|saved| saved.children);
+    while !queue.is_empty() {
+        let mut wave: Vec<(String, bool)> = Vec::with_capacity(MAX_PARALLEL_DIRS);
+        while wave.len() < MAX_PARALLEL_DIRS {
+            let Some(next) = queue.pop_front() else {
+                break;
+            };
+            wave.push(next);
         }
-        let children = match saved_children {
-            Some(children) => children,
-            None => {
-                let (etag, entries) = source.fetch_dir(&dir_rel).await?;
-                let children: Vec<CachedChild> = entries.iter().map(cached_child).collect();
-                if let (Some(cache), Some(etag)) = (cache, &etag)
-                    && let Err(e) = cache.store(cache_key, &dir_rel, etag, &children)
-                {
-                    tracing::debug!("listing cache save failed: {e}");
-                }
-                children
-            }
-        };
 
-        for child in children {
-            if child.rel_path.is_empty() || child.rel_path == dir_rel {
-                continue;
-            }
-            if matches_ignore(&child.rel_path, ignores) {
-                continue;
-            }
-            if child.is_dir {
-                let unchanged = match (cache, &child.etag) {
-                    (Some(cache), Some(etag)) => cache
-                        .folder(cache_key, &child.rel_path)
-                        .is_some_and(|saved| &saved.etag == etag),
-                    _ => false,
-                };
-                queue.push_back((child.rel_path, unchanged));
+        let fetched = futures_util::future::join_all(wave.into_iter().map(|(dir_rel, reuse)| async move {
+            let saved_children = if reuse {
+                cache
+                    .and_then(|cache| cache.folder(cache_key, &dir_rel))
+                    .map(|saved| saved.children)
             } else {
-                if let Some(counter) = scan {
-                    counter.add_file(child.size);
+                None
+            };
+            let children = match saved_children {
+                Some(children) => children,
+                None => {
+                    let (etag, entries) = source.fetch_dir(&dir_rel).await?;
+                    let children: Vec<CachedChild> = entries.iter().map(cached_child).collect();
+                    if let (Some(cache), Some(etag)) = (cache, &etag)
+                        && let Err(e) = cache.store(cache_key, &dir_rel, etag, &children)
+                    {
+                        tracing::debug!("listing cache save failed: {e}");
+                    }
+                    children
                 }
-                results.push(NextcloudEntry {
-                    rel_path: child.rel_path,
-                    is_dir: false,
-                    size: child.size,
-                    mtime_ms: child.mtime_ms,
-                    etag: child.etag,
-                });
+            };
+            Ok::<_, String>((dir_rel, children))
+        }))
+        .await;
+
+        for item in fetched {
+            let (dir_rel, children) = item?;
+            for child in children {
+                if child.rel_path.is_empty() || child.rel_path == dir_rel {
+                    continue;
+                }
+                if matches_ignore(&child.rel_path, ignores) {
+                    continue;
+                }
+                if child.is_dir {
+                    let unchanged = match (cache, &child.etag) {
+                        (Some(cache), Some(etag)) => cache
+                            .folder(cache_key, &child.rel_path)
+                            .is_some_and(|saved| &saved.etag == etag),
+                        _ => false,
+                    };
+                    queue.push_back((child.rel_path, unchanged));
+                } else {
+                    if let Some(counter) = scan {
+                        counter.add_file(child.size);
+                    }
+                    results.push(NextcloudEntry {
+                        rel_path: child.rel_path,
+                        is_dir: false,
+                        size: child.size,
+                        mtime_ms: child.mtime_ms,
+                        etag: child.etag,
+                    });
+                }
             }
         }
     }
