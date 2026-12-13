@@ -1,7 +1,8 @@
 use crate::listing_cache::ListingCache;
 use crate::providers::{build_driver, build_driver_cached, FileEntry, StorageDriver};
 use crate::{
-    conflict_path_for, delete_file_state, is_path_excluded, load_pair_file_states,
+    conflict_path_for, delete_file_state, is_conflict_copy_path, is_path_excluded,
+    load_pair_file_states,
     normalize_rel_path, now_epoch_secs, open_state_db, upsert_synced_state, BaselineState,
     BufferPool, DeleteGuardConfig, DeletePolicy, RamBudget, ScanCounter, SyncDirection, SyncPair,
     SyncReport,
@@ -802,6 +803,11 @@ async fn plan_pair_ops(
     let mut ops = Vec::new();
 
     for rel in all_paths {
+        // A conflict copy is bookkeeping for the user. Syncing it makes new
+        // conflicts, and one copy was seen to clash with its own upload.
+        if is_conflict_copy_path(rel) {
+            continue;
+        }
         if is_path_excluded(rel, &pair.excluded_paths) {
             if baselines.contains_key(rel) {
                 ops.push(EngineOp::PruneBaseline {
