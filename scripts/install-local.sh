@@ -102,6 +102,12 @@ Type=simple
 ExecStart=${BIN_DIR}/syncbear-gui
 Restart=on-failure
 RestartSec=5
+# A scan of a big tree can grow past the RAM budget alone, so keep the process
+# below this ceiling. Only SyncBear is restarted when it goes over; the rest of
+# the machine stays up instead of meeting the system-wide OOM killer.
+MemoryHigh=2G
+MemoryMax=3G
+MemorySwapMax=1G
 
 [Install]
 WantedBy=default.target

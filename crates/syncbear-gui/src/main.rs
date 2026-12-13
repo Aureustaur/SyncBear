@@ -103,6 +103,16 @@ struct SyncBearGui {
     chunk_kb_input: String,
     bandwidth_kbps_input: String,
     max_deletes_input: String,
+    /// Limits the user picked in Settings, before they are applied.
+    mem_soft_mb: u64,
+    mem_hard_mb: u64,
+    mem_swap_mb: u64,
+    /// The cap the kernel actually holds for this process, as (soft, hard, swap) MB.
+    live_cap: Option<(u64, u64, u64)>,
+    /// Where a new cap can be put for this run.
+    cap_target: syncbear_core::MemoryCapTarget,
+    /// When the live cap was read last, so the card reads it every few seconds.
+    live_cap_checked: std::time::Instant,
     runner: RunnerHandle,
     tray_rx: Receiver<TrayEvent>,
     tray_handle: Option<TrayController>,
@@ -132,6 +142,25 @@ impl SyncBearGui {
         let cfg = AppConfig::load_or_default(&cfg_path);
         let sys_theme = probe_system_theme();
         let applied_theme = apply_theme(&cc.egui_ctx, cfg.theme_mode, &sys_theme);
+        // Put the saved cap on this run before the card shows the live value.
+        // Outside the systemd service there is no unit to set, so this is a no-op.
+        let cap_note = syncbear_core::apply_saved_memory_cap(
+            cfg.memory_soft_limit_mb,
+            cfg.memory_hard_limit_mb,
+            cfg.memory_swap_limit_mb,
+        )
+        .err();
+        let live_cap = syncbear_core::read_memory_cap();
+        let cap_target = syncbear_core::memory_cap_target();
+        // Start the sliders on the real cap, so they show what the app uses.
+        let (mem_soft_mb, mem_hard_mb, mem_swap_mb) = match live_cap {
+            Some((soft, hard, swap)) if soft > 0 && hard >= soft => (soft, hard, swap),
+            _ => (
+                cfg.memory_soft_limit_mb,
+                cfg.memory_hard_limit_mb,
+                cfg.memory_swap_limit_mb,
+            ),
+        };
         let default_local = dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("SyncBear")
@@ -174,10 +203,19 @@ impl SyncBearGui {
             chunk_kb_input: cfg.ram_budget.chunk_size_kb.to_string(),
             bandwidth_kbps_input: cfg.ram_budget.max_bandwidth_kbps.to_string(),
             max_deletes_input: cfg.delete_guard.max_deletions_per_run.to_string(),
+            mem_soft_mb,
+            mem_hard_mb,
+            mem_swap_mb,
+            live_cap,
+            cap_target,
+            live_cap_checked: std::time::Instant::now(),
             last_theme_mode: cfg.theme_mode,
             cfg_path,
             cfg,
-            status_msg: "Ready".into(),
+            status_msg: match cap_note {
+                Some(err) => format!("Memory cap not applied: {err}"),
+                None => "Ready".into(),
+            },
             hidden_to_tray: false,
             hide_supported: std::env::var_os("WAYLAND_DISPLAY").is_none(),
             backend_label: window_backend_label(),
@@ -995,6 +1033,176 @@ impl SyncBearGui {
             .show(ui, |ui| self.draw_settings_cards(ui, ctx, snapshot));
     }
 
+    /// One cap for the engine, the window and the tray: they share one process.
+    fn draw_memory_cap_card(&mut self, ui: &mut egui::Ui) {
+        let card = egui::Frame::new()
+            .fill(self.applied_theme.card_bg)
+            .stroke(self.applied_theme.card_stroke)
+            .corner_radius(8)
+            .inner_margin(egui::Margin::same(14));
+        let (rec_soft, rec_hard, rec_swap) = syncbear_core::recommended_memory_cap();
+
+        // Follow the real cap. When it changes outside this card, the sliders
+        // move with it, so they can never show a value the app does not use.
+        if self.live_cap_checked.elapsed() >= std::time::Duration::from_secs(2) {
+            self.cap_target = syncbear_core::memory_cap_target();
+            let fresh = syncbear_core::read_memory_cap();
+            if fresh != self.live_cap
+                && let Some((soft, hard, swap)) =
+                    fresh.filter(|(soft, hard, _)| *soft > 0 && hard >= soft)
+            {
+                self.mem_soft_mb = soft;
+                self.mem_hard_mb = hard;
+                self.mem_swap_mb = swap;
+            }
+            self.live_cap = fresh;
+            self.live_cap_checked = std::time::Instant::now();
+        }
+
+        card.show(ui, |ui| {
+            ui.strong("Memory cap for the whole app");
+            ui.label(
+                egui::RichText::new(
+                    "The engine, the window and the tray share one process and one memory cap. \
+                     The soft limit makes the app give memory back before it grows further. \
+                     The hard limit stops the app, so other programs keep their memory.",
+                )
+                .small()
+                .color(self.applied_theme.muted_text),
+            );
+            ui.add_space(6.0);
+
+            ui.add(
+                egui::Slider::new(
+                    &mut self.mem_soft_mb,
+                    syncbear_core::MEMORY_SOFT_FLOOR_MB..=8192,
+                )
+                .step_by(128.0)
+                .text("Soft limit (MB)"),
+            );
+            ui.add(
+                egui::Slider::new(
+                    &mut self.mem_hard_mb,
+                    syncbear_core::MEMORY_SOFT_FLOOR_MB..=12288,
+                )
+                .step_by(128.0)
+                .text("Hard limit (MB)"),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.mem_swap_mb, 0..=8192)
+                    .step_by(128.0)
+                    .text("Swap limit (MB, 0 = no swap)"),
+            );
+
+            // Keep the pair in order: the hard limit is never below the soft one.
+            if self.mem_soft_mb > self.mem_hard_mb {
+                self.mem_hard_mb = self.mem_soft_mb;
+            }
+            if self.mem_hard_mb < self.mem_soft_mb {
+                self.mem_soft_mb = self.mem_hard_mb;
+            }
+
+            // Show what the kernel really holds for this process right now.
+            let (live_text, live_matches) = match self.live_cap {
+                Some((soft, hard, swap)) => (
+                    format!("Live cap now: {soft} MB soft, {hard} MB hard, {swap} MB swap"),
+                    (soft, hard, swap) == (self.mem_soft_mb, self.mem_hard_mb, self.mem_swap_mb),
+                ),
+                None => (
+                    "Live cap now: not set. The app is not running as syncbear.service.".to_string(),
+                    false,
+                ),
+            };
+            ui.label(
+                egui::RichText::new(live_text).small().color(if live_matches {
+                    self.applied_theme.success
+                } else {
+                    self.applied_theme.warning
+                }),
+            );
+
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "Recommended: {rec_soft} MB soft, {rec_hard} MB hard and {rec_swap} MB swap. \
+                     A full scan of a folder with 780,000 files peaked near 1,700 MB. \
+                     The soft limit is above that, so a normal scan is never slowed for nothing. \
+                     The hard limit adds half again, so a runaway scan cannot push other programs out of memory. \
+                     The swap limit covers the quiet moments without letting the app fill the swap of the machine."
+                ))
+                .small()
+                .color(self.applied_theme.muted_text),
+            );
+
+            // Say plainly where the cap goes, or why it cannot be set here.
+            let can_apply = !matches!(self.cap_target, syncbear_core::MemoryCapTarget::NotPossible);
+            let (target_text, target_color) = match &self.cap_target {
+                syncbear_core::MemoryCapTarget::Service => (
+                    "This run is the syncbear service, so the cap is saved for the next boot too."
+                        .to_string(),
+                    self.applied_theme.muted_text,
+                ),
+                syncbear_core::MemoryCapTarget::OwnCgroup(_) => (
+                    "This run has a memory group of its own, so the cap holds until SyncBear stops."
+                        .to_string(),
+                    self.applied_theme.muted_text,
+                ),
+                syncbear_core::MemoryCapTarget::NotPossible => (
+                    "This run shares a memory group with other programs, so a cap here would limit \
+                     them too. Start SyncBear as the syncbear service to use a cap."
+                        .to_string(),
+                    self.applied_theme.warning,
+                ),
+            };
+            ui.label(
+                egui::RichText::new(target_text)
+                    .small()
+                    .color(target_color),
+            );
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(format!(
+                        "Use recommended ({rec_soft} / {rec_hard} / {rec_swap} MB)"
+                    ))
+                    .clicked()
+                {
+                    self.mem_soft_mb = rec_soft;
+                    self.mem_hard_mb = rec_hard;
+                    self.mem_swap_mb = rec_swap;
+                    self.status_msg = format!(
+                        "Recommended cap loaded: {rec_soft} MB soft, {rec_hard} MB hard, {rec_swap} MB swap. Press Apply cap to use it."
+                    );
+                }
+                if ui
+                    .add_enabled(can_apply, egui::Button::new("Apply cap"))
+                    .clicked()
+                {
+                    match syncbear_core::apply_memory_cap(
+                        self.mem_soft_mb,
+                        self.mem_hard_mb,
+                        self.mem_swap_mb,
+                    ) {
+                        Ok(msg) => {
+                            self.cfg.memory_soft_limit_mb = self.mem_soft_mb;
+                            self.cfg.memory_hard_limit_mb = self.mem_hard_mb;
+                            self.cfg.memory_swap_limit_mb = self.mem_swap_mb;
+                            self.save_config();
+                            // Read the cap back, so the card shows the real value.
+                            self.live_cap = syncbear_core::read_memory_cap();
+                            self.live_cap_checked = std::time::Instant::now();
+                            self.status_msg = msg;
+                        }
+                        Err(err) => {
+                            self.status_msg = format!("Memory cap not changed: {err}");
+                        }
+                    }
+                }
+            });
+        });
+    }
+
     fn draw_theme_selector(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut selected = self.cfg.theme_mode;
         egui::ComboBox::from_id_salt("theme_selector")
@@ -1276,6 +1484,9 @@ impl SyncBearGui {
                 self.save_settings_inputs();
             }
         });
+
+        ui.add_space(10.0);
+        self.draw_memory_cap_card(ui);
 
         ui.add_space(10.0);
 
