@@ -519,14 +519,16 @@ pub fn is_path_excluded(rel_path: &str, excluded_paths: &[String]) -> bool {
     })
 }
 
-/// True for a conflict copy that SyncBear made, such as
-/// `report.syncbear-conflict-20261213-012002.pdf`.
+/// True for a conflict copy: a file SyncBear made, such as
+/// `report.syncbear-conflict-20261213-012002.pdf`, or one the Nextcloud
+/// client made, such as `report (conflicted copy 2026-12-08 180047).pdf`.
 ///
 /// A copy is bookkeeping for the user, not a file to sync. Sending it to the
 /// other side makes new conflicts, and a copy of a copy was seen on a real
 /// tree, so the pair plan skips every such path.
 pub fn is_conflict_copy_path(rel_path: &str) -> bool {
     crate::conflicts::parse_conflict_filename(rel_path).is_some()
+        || crate::conflicts::has_client_conflict_suffix(rel_path)
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1816,8 +1818,12 @@ mod tests {
         assert!(is_conflict_copy_path(
             "Arduino/LICENSE.syncbear-conflict-20261213-012002.syncbear-conflict-20261213-082201"
         ));
+        assert!(is_conflict_copy_path(
+            "Docs/report (conflicted copy 2026-12-08 180047).pdf"
+        ));
         assert!(!is_conflict_copy_path("Docs/report.pdf"));
         assert!(!is_conflict_copy_path("Docs/syncbear-conflict-.pdf"));
+        assert!(!is_conflict_copy_path("Docs/report (conflicted copy).pdf"));
     }
 
     #[test]

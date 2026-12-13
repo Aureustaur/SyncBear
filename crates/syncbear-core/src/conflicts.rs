@@ -112,6 +112,41 @@ impl BulkConflictChoice {
     }
 }
 
+/// True for the Nextcloud client's conflict copy name, such as
+/// `report (conflicted copy 2026-12-08 180047).pdf`.
+///
+/// The stamp must look like a date and a time, so a file that only talks about
+/// conflicts is not mistaken for a copy.
+pub fn has_client_conflict_suffix(rel_path: &str) -> bool {
+    const MARK: &str = " (conflicted copy ";
+    let name = rel_path
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or(rel_path);
+    let Some(start) = name.rfind(MARK) else {
+        return false;
+    };
+    let after = &name[start + MARK.len()..];
+    let Some(end) = after.find(')') else {
+        return false;
+    };
+    let stamp = &after[..end];
+    let tail = &after[end + 1..];
+    if !(tail.is_empty() || tail.starts_with('.')) {
+        return false;
+    }
+    // "YYYY-MM-DD HHMMSS"
+    let bytes = stamp.as_bytes();
+    bytes.len() == 17
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b' '
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 4 | 7 | 10) || b.is_ascii_digit())
+}
+
 fn is_valid_stamp(stamp: &str) -> bool {
     let bytes = stamp.as_bytes();
     if bytes.len() != 15 || bytes[8] != b'-' {
