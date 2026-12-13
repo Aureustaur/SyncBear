@@ -37,6 +37,10 @@ pub struct SyncPlanPreview {
     pub delete_local: Vec<String>,
     pub delete_remote: Vec<String>,
     pub conflicts: Vec<String>,
+    /// Conflict candidates with the same size on both sides. The run reads
+    /// them and makes no copy when the bytes match. A preview reads nothing,
+    /// so it lists them here instead of calling them conflicts.
+    pub maybe_identical: Vec<String>,
     pub skipped: usize,
     pub warnings: Vec<String>,
 }
@@ -161,7 +165,8 @@ fn entries_identical(src: &FileEntry, dst: &FileEntry) -> bool {
 ///
 /// A conflict copy costs the user time, so make one only when the two files
 /// really differ. Equal content just records the state and leaves the pair
-/// alone. The preview compares too, so it shows what the run will do.
+/// alone. A preview passes no pool, so it reads nothing and keeps the
+/// conflict op; it lists those files under `maybe_identical` instead.
 #[allow(clippy::too_many_arguments)]
 async fn conflict_op(
     src_drv: &dyn StorageDriver,
@@ -171,17 +176,19 @@ async fn conflict_op(
     dst: &FileEntry,
     winner_is_src: bool,
     now: u64,
-    pool: &BufferPool,
+    pool: Option<&BufferPool>,
 ) -> EngineOp {
-    if same_content(src_drv, dst_drv, src, dst, pool).await {
-        return EngineOp::RefreshBaseline {
-            rel_path: rel.to_string(),
-            local_size: src.size,
-            local_mtime: src.mtime_ms / 1000,
-            remote_size: dst.size,
-            remote_mtime_ms: dst.mtime_ms,
-            remote_etag: dst.etag.clone(),
-        };
+    if let Some(pool) = pool {
+        if same_content(src_drv, dst_drv, src, dst, pool).await {
+            return EngineOp::RefreshBaseline {
+                rel_path: rel.to_string(),
+                local_size: src.size,
+                local_mtime: src.mtime_ms / 1000,
+                remote_size: dst.size,
+                remote_mtime_ms: dst.mtime_ms,
+                remote_etag: dst.etag.clone(),
+            };
+        }
     }
     EngineOp::ConflictCopyAndSync {
         rel_path: rel.to_string(),
@@ -345,8 +352,8 @@ pub async fn preview_sync_pair_async_with_guard(
     pair: &SyncPair,
     guard: &DeleteGuardConfig,
 ) -> Result<SyncPlanPreview, String> {
-    let pool = BufferPool::from_budget(&RamBudget::default())?;
-    let planned = plan_pair_ops(db_path, pair, true, None, &pool).await?;
+    // A preview reads no file content, so it needs no buffer pool.
+    let planned = plan_pair_ops(db_path, pair, true, None, None).await?;
     let (filtered_ops, mut report) = apply_delete_guard(planned.transfer_ops, planned.report, guard);
     let mut preview = SyncPlanPreview {
         pair_id: pair.id.clone(),
@@ -362,7 +369,20 @@ pub async fn preview_sync_pair_async_with_guard(
             EngineOp::Download { rel_path, .. } => preview.downloads.push(rel_path),
             EngineOp::DeleteLocal { rel_path, .. } => preview.delete_local.push(rel_path),
             EngineOp::DeleteRemote { rel_path, .. } => preview.delete_remote.push(rel_path),
-            EngineOp::ConflictCopyAndSync { rel_path, .. } => preview.conflicts.push(rel_path),
+            EngineOp::ConflictCopyAndSync {
+                rel_path,
+                src_entry,
+                dst_entry,
+                ..
+            } => {
+                // Only equal sizes can turn out to be the same bytes, so the
+                // preview can name them without reading anything.
+                if src_entry.size == dst_entry.size && src_entry.size >= 0 {
+                    preview.maybe_identical.push(rel_path);
+                } else {
+                    preview.conflicts.push(rel_path);
+                }
+            }
             EngineOp::RefreshBaseline { .. } | EngineOp::PruneBaseline { .. } => {}
         }
     }
@@ -415,7 +435,7 @@ pub async fn run_sync_pair_async_with_scan(
     progress_tx: Option<mpsc::UnboundedSender<SyncProgress>>,
     scan: Arc<ScanCounter>,
 ) -> Result<SyncReport, String> {
-    let planned = plan_pair_ops(db_path, pair, false, Some(scan), pool).await?;
+    let planned = plan_pair_ops(db_path, pair, false, Some(scan), Some(pool)).await?;
     if planned.report.paused_reason.is_some() {
         return Ok(planned.report);
     }
@@ -719,7 +739,7 @@ async fn plan_pair_ops(
     pair: &SyncPair,
     read_only_db: bool,
     scan: Option<Arc<ScanCounter>>,
-    pool: &BufferPool,
+    pool: Option<&BufferPool>,
 ) -> Result<PlannedPair, String> {
     let mut report = SyncReport {
         pair_id: pair.id.clone(),
@@ -1778,6 +1798,59 @@ mod tests {
         assert!(!dst.join("to_upload.txt").exists());
         assert!(!src.join("to_download.txt").exists());
         assert!(!db.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_lists_same_size_files_without_reading_them() {
+        let root = std::env::temp_dir().join(format!(
+            "syncbear-preview-size-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let db = root.join("state.db");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        // Equal sizes on both sides: one pair differs in content, one does not.
+        std::fs::write(src.join("a.txt"), b"left").unwrap();
+        std::fs::write(dst.join("a.txt"), b"rght").unwrap();
+        std::fs::write(src.join("b.txt"), b"same").unwrap();
+        std::fs::write(dst.join("b.txt"), b"same").unwrap();
+        for name in ["a.txt", "b.txt"] {
+            set_mtime(&src.join(name), 1_766_000_000);
+            set_mtime(&dst.join(name), 1_763_000_000);
+        }
+
+        let pair = SyncPair {
+            id: "prev-size-1".into(),
+            name: "Preview size".into(),
+            enabled: true,
+            direction: SyncDirection::Bidirectional,
+            source: Endpoint::Local { path: src.clone() },
+            target: Endpoint::Local { path: dst.clone() },
+            db_path_override: None,
+            ignore_patterns: vec![],
+            excluded_paths: vec![],
+            poll_interval_secs: 60,
+            start_on_launch: true,
+        };
+
+        let preview = preview_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
+        assert!(
+            preview.conflicts.is_empty(),
+            "a preview must not call these conflicts: {:?}",
+            preview.conflicts
+        );
+        assert_eq!(preview.maybe_identical.len(), 2);
+        assert!(!db.exists(), "the preview must not write state");
+
+        // The run reads them: the equal pair makes no copy, the other does.
+        let r = run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
+        assert_eq!(r.conflicts, 1, "only the different pair conflicts");
+        assert_eq!(conflict_copies(&src) + conflict_copies(&dst), 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }

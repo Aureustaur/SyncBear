@@ -332,6 +332,9 @@ fn print_preview(preview: &SyncPlanPreview) {
     for p in &preview.conflicts {
         println!("  ! conflict: {p}");
     }
+    for p in &preview.maybe_identical {
+        println!("  ? same size, may match: {p} (a sync reads it, a preview does not)");
+    }
 }
 
 fn select_pairs(

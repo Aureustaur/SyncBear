@@ -3058,12 +3058,13 @@ impl SyncBearGui {
                         }
                         ui.label(
                             egui::RichText::new(format!(
-                                "Uploads: {}  •  Downloads: {}  •  Delete Local: {}  •  Delete Remote: {}  •  Conflicts: {}  •  Skipped: {}",
+                                "Uploads: {}  •  Downloads: {}  •  Delete Local: {}  •  Delete Remote: {}  •  Conflicts: {}  •  Same size: {}  •  Skipped: {}",
                                 plan.uploads.len(),
                                 plan.downloads.len(),
                                 plan.delete_local.len(),
                                 plan.delete_remote.len(),
                                 plan.conflicts.len(),
+                                plan.maybe_identical.len(),
                                 plan.skipped
                             ))
                             .strong(),
@@ -3076,6 +3077,7 @@ impl SyncBearGui {
                                 && plan.delete_local.is_empty()
                                 && plan.delete_remote.is_empty()
                                 && plan.conflicts.is_empty()
+                                && plan.maybe_identical.is_empty()
                                 && plan.warnings.is_empty()
                             {
                                 ui.label(
@@ -3097,6 +3099,14 @@ impl SyncBearGui {
                             }
                             for p in &plan.conflicts {
                                 ui.colored_label(self.applied_theme.warning, format!("! Conflict: {p}"));
+                            }
+                            for p in &plan.maybe_identical {
+                                ui.colored_label(
+                                    self.applied_theme.muted_text,
+                                    format!(
+                                        "? Same size, may already match: {p} (the sync reads it, and makes no copy when the bytes are equal)"
+                                    ),
+                                );
                             }
                             for w in &plan.warnings {
                                 ui.colored_label(self.applied_theme.warning, format!("Warning: {w}"));
