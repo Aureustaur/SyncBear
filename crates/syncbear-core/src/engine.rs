@@ -89,6 +89,7 @@ enum EngineOp {
     },
 }
 
+#[derive(Clone)]
 enum ExecutedEngineOp {
     Uploaded {
         rel_path: String,
@@ -327,6 +328,7 @@ pub async fn run_sync_pair_async_with_scan(
     crate::memory_trace("sync: before exec");
     let (executed, op_errors) = execute_transfer_ops(
         &pair.id,
+        db_path,
         transfer_ops,
         src_driver,
         dst_driver,
@@ -393,53 +395,6 @@ pub async fn run_sync_pair_async_with_scan(
                     delete_file_state(&conn, &pair_id_w, &rel_path).map_err(|e| e.to_string())?;
                 }
                 _ => {}
-            }
-        }
-        for item in executed {
-            match item {
-                ExecutedEngineOp::Uploaded {
-                    rel_path,
-                    local_size,
-                    local_mtime,
-                    remote_size,
-                    remote_mtime_ms,
-                    remote_etag,
-                    ..
-                }
-                | ExecutedEngineOp::Downloaded {
-                    rel_path,
-                    local_size,
-                    local_mtime,
-                    remote_size,
-                    remote_mtime_ms,
-                    remote_etag,
-                    ..
-                }
-                | ExecutedEngineOp::ConflictResolved {
-                    rel_path,
-                    local_size,
-                    local_mtime,
-                    remote_size,
-                    remote_mtime_ms,
-                    remote_etag,
-                    ..
-                } => {
-                    upsert_synced_state(
-                        &conn,
-                        &pair_id_w,
-                        &rel_path,
-                        local_size,
-                        local_mtime,
-                        remote_size,
-                        remote_mtime_ms,
-                        remote_etag.as_deref(),
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                ExecutedEngineOp::DeletedLocal { rel_path }
-                | ExecutedEngineOp::DeletedRemote { rel_path } => {
-                    delete_file_state(&conn, &pair_id_w, &rel_path).map_err(|e| e.to_string())?;
-                }
             }
         }
         Ok(())
@@ -1094,6 +1049,7 @@ fn apply_delete_guard(
 
 async fn execute_transfer_ops(
     pair_id: &str,
+    db_path: &Path,
     ops: Vec<EngineOp>,
     src_driver: Arc<Box<dyn StorageDriver>>,
     dst_driver: Arc<Box<dyn StorageDriver>>,
@@ -1104,6 +1060,78 @@ async fn execute_transfer_ops(
     if ops.is_empty() {
         return (Vec::new(), Vec::new());
     }
+    // Save each finished file as it comes, so a stop in the middle of a long
+    // run keeps the record. A lost record makes the file look new, and a new
+    // file that also changed on the other side becomes a conflict.
+    let (state_tx, mut state_rx) = mpsc::unbounded_channel::<ExecutedEngineOp>();
+    let db_for_writer = db_path.to_path_buf();
+    let pair_for_writer = pair_id.to_string();
+    let writer = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        const BATCH: usize = 200;
+        let conn = open_state_db(&db_for_writer).map_err(|e| e.to_string())?;
+        let mut batch: Vec<ExecutedEngineOp> = Vec::with_capacity(BATCH);
+        let flush = |batch: &mut Vec<ExecutedEngineOp>| -> Result<(), String> {
+            for state in batch.drain(..) {
+                match state {
+                    ExecutedEngineOp::Uploaded {
+                        rel_path,
+                        local_size,
+                        local_mtime,
+                        remote_size,
+                        remote_mtime_ms,
+                        remote_etag,
+                        ..
+                    }
+                    | ExecutedEngineOp::Downloaded {
+                        rel_path,
+                        local_size,
+                        local_mtime,
+                        remote_size,
+                        remote_mtime_ms,
+                        remote_etag,
+                        ..
+                    }
+                    | ExecutedEngineOp::ConflictResolved {
+                        rel_path,
+                        local_size,
+                        local_mtime,
+                        remote_size,
+                        remote_mtime_ms,
+                        remote_etag,
+                        ..
+                    } => {
+                        upsert_synced_state(
+                            &conn,
+                            &pair_for_writer,
+                            &rel_path,
+                            local_size,
+                            local_mtime,
+                            remote_size,
+                            remote_mtime_ms,
+                            remote_etag.as_deref(),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    ExecutedEngineOp::DeletedLocal { rel_path }
+                    | ExecutedEngineOp::DeletedRemote { rel_path } => {
+                        delete_file_state(&conn, &pair_for_writer, &rel_path)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        while let Some(item) = state_rx.blocking_recv() {
+            batch.push(item);
+            if batch.len() >= BATCH {
+                flush(&mut batch)?;
+            }
+        }
+        if !batch.is_empty() {
+            flush(&mut batch)?;
+        }
+        Ok(())
+    });
     let files_total = ops.len();
     let bytes_total: u64 = ops
         .iter()
@@ -1127,6 +1155,7 @@ async fn execute_transfer_ops(
         let d_drv = Arc::clone(&dst_driver);
         let pool_c = pool.clone();
         let tx_c = progress_tx.clone();
+        let state_tx_c = state_tx.clone();
         let pair_id_c = pair_id.to_string();
         let files_done_c = Arc::clone(&files_done);
         let bytes_done_c = Arc::clone(&bytes_done);
@@ -1296,6 +1325,7 @@ async fn execute_transfer_ops(
                 | ExecutedEngineOp::ConflictResolved { bytes, .. } => *bytes,
                 _ => 0,
             };
+            let _ = state_tx_c.send(result.clone());
             let done_cnt = files_done_c.fetch_add(1, Ordering::Relaxed) + 1;
             let done_b = bytes_done_c.fetch_add(op_bytes, Ordering::Relaxed) + op_bytes;
             if let Some(tx) = &tx_c {
@@ -1320,6 +1350,12 @@ async fn execute_transfer_ops(
             Ok(Err(err)) => errors.push(err),
             Err(join_err) => errors.push(format!("sync worker panicked: {join_err}")),
         }
+    }
+    drop(state_tx);
+    match writer.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!(pair = %pair_id, error = %err, "Could not save file states"),
+        Err(err) => warn!(pair = %pair_id, error = %err, "State writer panicked"),
     }
     (out, errors)
 }
