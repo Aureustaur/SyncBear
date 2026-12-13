@@ -161,7 +161,7 @@ fn entries_identical(src: &FileEntry, dst: &FileEntry) -> bool {
 ///
 /// A conflict copy costs the user time, so make one only when the two files
 /// really differ. Equal content just records the state and leaves the pair
-/// alone. A preview makes no network calls, so it keeps the conflict.
+/// alone. The preview compares too, so it shows what the run will do.
 #[allow(clippy::too_many_arguments)]
 async fn conflict_op(
     src_drv: &dyn StorageDriver,
@@ -172,9 +172,8 @@ async fn conflict_op(
     winner_is_src: bool,
     now: u64,
     pool: &BufferPool,
-    preview: bool,
 ) -> EngineOp {
-    if !preview && same_content(src_drv, dst_drv, src, dst, pool).await {
+    if same_content(src_drv, dst_drv, src, dst, pool).await {
         return EngineOp::RefreshBaseline {
             rel_path: rel.to_string(),
             local_size: src.size,
@@ -866,7 +865,6 @@ async fn plan_pair_ops(
                                 false,
                                 now,
                                 pool,
-                                read_only_db,
                             )
                             .await;
                             if matches!(op, EngineOp::RefreshBaseline { .. }) {
@@ -887,7 +885,6 @@ async fn plan_pair_ops(
                             false,
                             now,
                             pool,
-                            read_only_db,
                         )
                         .await;
                         if matches!(op, EngineOp::RefreshBaseline { .. }) {
@@ -919,7 +916,6 @@ async fn plan_pair_ops(
                                     s.mtime_ms >= d.mtime_ms,
                                     now,
                                     pool,
-                                    read_only_db,
                                 )
                                 .await;
                                 if matches!(op, EngineOp::RefreshBaseline { .. }) {
@@ -940,7 +936,6 @@ async fn plan_pair_ops(
                             s.mtime_ms >= d.mtime_ms,
                             now,
                             pool,
-                            read_only_db,
                         )
                         .await;
                         if matches!(op, EngineOp::RefreshBaseline { .. }) {
