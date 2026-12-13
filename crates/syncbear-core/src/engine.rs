@@ -89,7 +89,6 @@ enum EngineOp {
     },
 }
 
-#[derive(Clone)]
 enum ExecutedEngineOp {
     Uploaded {
         rel_path: String,
@@ -430,9 +429,14 @@ pub async fn run_sync_pair_async_with_scan(
         return Ok(report);
     }
 
+    // Save the rows for files that are already in sync first: a stop in the
+    // middle of the run must not lose them.
+    write_metadata_states(db_path, &pair.id, metadata_ops).await?;
+    crate::memory_trace("sync: after baseline write");
+
     let move_to_trash = guard.policy == DeletePolicy::MoveToTrash;
     crate::memory_trace("sync: before exec");
-    let (executed, op_errors) = execute_transfer_ops(
+    let (counts, op_errors) = execute_transfer_ops(
         &pair.id,
         db_path,
         transfer_ops,
@@ -442,72 +446,7 @@ pub async fn run_sync_pair_async_with_scan(
         move_to_trash,
         progress_tx,
     )
-    .await;
-
-    let executed_count = executed.len();
-    let db_path_w = db_path.to_path_buf();
-    let pair_id_w = pair.id.clone();
-    let mut uploaded = 0usize;
-    let mut downloaded = 0usize;
-    let mut deleted_local = 0usize;
-    let mut deleted_remote = 0usize;
-    let mut conflicts = 0usize;
-    let mut bytes_transferred = 0u64;
-
-    for item in &executed {
-        match item {
-            ExecutedEngineOp::Uploaded { bytes, .. } => {
-                uploaded += 1;
-                bytes_transferred += *bytes;
-            }
-            ExecutedEngineOp::Downloaded { bytes, .. } => {
-                downloaded += 1;
-                bytes_transferred += *bytes;
-            }
-            ExecutedEngineOp::ConflictResolved { bytes, .. } => {
-                conflicts += 1;
-                bytes_transferred += *bytes;
-            }
-            ExecutedEngineOp::DeletedLocal { .. } => deleted_local += 1,
-            ExecutedEngineOp::DeletedRemote { .. } => deleted_remote += 1,
-        }
-    }
-
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let conn = open_state_db(&db_path_w).map_err(|e| e.to_string())?;
-        for op in metadata_ops {
-            match op {
-                EngineOp::RefreshBaseline {
-                    rel_path,
-                    local_size,
-                    local_mtime,
-                    remote_size,
-                    remote_mtime_ms,
-                    remote_etag,
-                } => {
-                    upsert_synced_state(
-                        &conn,
-                        &pair_id_w,
-                        &rel_path,
-                        local_size,
-                        local_mtime,
-                        remote_size,
-                        remote_mtime_ms,
-                        remote_etag.as_deref(),
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                EngineOp::PruneBaseline { rel_path } => {
-                    delete_file_state(&conn, &pair_id_w, &rel_path).map_err(|e| e.to_string())?;
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| format!("DB write task panicked: {e}"))??;
-    crate::memory_trace("sync: after db write");
+    .await?;
 
     if !op_errors.is_empty() {
         for err in &op_errors {
@@ -515,18 +454,18 @@ pub async fn run_sync_pair_async_with_scan(
         }
         return Err(format!(
             "{} transfer(s) succeeded, {} failed: {}",
-            executed_count,
+            counts.finished,
             op_errors.len(),
             op_errors.join("; ")
         ));
     }
 
-    report.uploaded = uploaded;
-    report.downloaded = downloaded;
-    report.deleted_local = deleted_local;
-    report.deleted_remote = deleted_remote;
-    report.conflicts = conflicts;
-    report.bytes_transferred = bytes_transferred;
+    report.uploaded = counts.uploaded;
+    report.downloaded = counts.downloaded;
+    report.deleted_local = counts.deleted_local;
+    report.deleted_remote = counts.deleted_remote;
+    report.conflicts = counts.conflicts;
+    report.bytes_transferred = counts.bytes;
 
     info!(
         pair = %pair.name,
@@ -1186,6 +1125,180 @@ fn apply_delete_guard(
     (ops, report)
 }
 
+/// Files and bytes a run finished, for the report.
+#[derive(Default)]
+struct TransferCounts {
+    uploaded: usize,
+    downloaded: usize,
+    deleted_local: usize,
+    deleted_remote: usize,
+    conflicts: usize,
+    bytes: u64,
+    finished: usize,
+}
+
+impl TransferCounts {
+    fn add(&mut self, state: &ExecutedEngineOp) {
+        self.finished += 1;
+        match state {
+            ExecutedEngineOp::Uploaded { bytes, .. } => {
+                self.uploaded += 1;
+                self.bytes += *bytes;
+            }
+            ExecutedEngineOp::Downloaded { bytes, .. } => {
+                self.downloaded += 1;
+                self.bytes += *bytes;
+            }
+            ExecutedEngineOp::ConflictResolved { bytes, .. } => {
+                self.conflicts += 1;
+                self.bytes += *bytes;
+            }
+            ExecutedEngineOp::DeletedLocal { .. } => self.deleted_local += 1,
+            ExecutedEngineOp::DeletedRemote { .. } => self.deleted_remote += 1,
+        }
+    }
+}
+
+/// Write the record of one finished file.
+fn save_state(
+    conn: &rusqlite::Connection,
+    pair_id: &str,
+    state: &ExecutedEngineOp,
+) -> Result<(), String> {
+    match state {
+        ExecutedEngineOp::Uploaded {
+            rel_path,
+            local_size,
+            local_mtime,
+            remote_size,
+            remote_mtime_ms,
+            remote_etag,
+            ..
+        }
+        | ExecutedEngineOp::Downloaded {
+            rel_path,
+            local_size,
+            local_mtime,
+            remote_size,
+            remote_mtime_ms,
+            remote_etag,
+            ..
+        }
+        | ExecutedEngineOp::ConflictResolved {
+            rel_path,
+            local_size,
+            local_mtime,
+            remote_size,
+            remote_mtime_ms,
+            remote_etag,
+            ..
+        } => upsert_synced_state(
+            conn,
+            pair_id,
+            rel_path,
+            *local_size,
+            *local_mtime,
+            *remote_size,
+            *remote_mtime_ms,
+            remote_etag.as_deref(),
+        )
+        .map_err(|e| e.to_string()),
+        ExecutedEngineOp::DeletedLocal { rel_path }
+        | ExecutedEngineOp::DeletedRemote { rel_path } => {
+            delete_file_state(conn, pair_id, rel_path).map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Run `write` as one database transaction, so a long run is not slowed by a
+/// commit for every file.
+fn in_transaction(
+    conn: &rusqlite::Connection,
+    write: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    conn.execute_batch("BEGIN")
+        .map_err(|e| e.to_string())?;
+    match write() {
+        Ok(()) => conn.execute_batch("COMMIT").map_err(|e| e.to_string()),
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
+}
+
+/// Save the "already in sync" rows before any file moves, so a stop in the
+/// middle of a run does not lose them either.
+async fn write_metadata_states(
+    db_path: &Path,
+    pair_id: &str,
+    ops: Vec<EngineOp>,
+) -> Result<(), String> {
+    let db_path = db_path.to_path_buf();
+    let pair_id = pair_id.to_string();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let conn = open_state_db(&db_path).map_err(|e| e.to_string())?;
+        in_transaction(&conn, || {
+            for op in ops {
+                match op {
+                EngineOp::RefreshBaseline {
+                    rel_path,
+                    local_size,
+                    local_mtime,
+                    remote_size,
+                    remote_mtime_ms,
+                    remote_etag,
+                } => upsert_synced_state(
+                    &conn,
+                    &pair_id,
+                    &rel_path,
+                    local_size,
+                    local_mtime,
+                    remote_size,
+                    remote_mtime_ms,
+                    remote_etag.as_deref(),
+                )
+                .map_err(|e| e.to_string())?,
+                EngineOp::PruneBaseline { rel_path } => {
+                    delete_file_state(&conn, &pair_id, &rel_path).map_err(|e| e.to_string())?
+                }
+                _ => {}
+                }
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("DB write task panicked: {e}"))?
+}
+
+/// Save a batch of finished files and empty the batch.
+async fn flush_states(
+    conn: &Arc<std::sync::Mutex<rusqlite::Connection>>,
+    pair_id: &str,
+    pending: &mut Vec<ExecutedEngineOp>,
+) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let batch = std::mem::take(pending);
+    let conn = Arc::clone(conn);
+    let pair_id = pair_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let guard = conn
+            .lock()
+            .map_err(|_| "file state lock is poisoned".to_string())?;
+        in_transaction(&guard, || {
+            for state in &batch {
+                save_state(&guard, &pair_id, state)?;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("state write task panicked: {e}"))?
+}
+
 async fn execute_transfer_ops(
     pair_id: &str,
     db_path: &Path,
@@ -1195,82 +1308,16 @@ async fn execute_transfer_ops(
     pool: BufferPool,
     move_to_trash: bool,
     progress_tx: Option<mpsc::UnboundedSender<SyncProgress>>,
-) -> (Vec<ExecutedEngineOp>, Vec<String>) {
+) -> Result<(TransferCounts, Vec<String>), String> {
     if ops.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Ok((TransferCounts::default(), Vec::new()));
     }
     // Save each finished file as it comes, so a stop in the middle of a long
     // run keeps the record. A lost record makes the file look new, and a new
     // file that also changed on the other side becomes a conflict.
-    let (state_tx, mut state_rx) = mpsc::unbounded_channel::<ExecutedEngineOp>();
-    let db_for_writer = db_path.to_path_buf();
-    let pair_for_writer = pair_id.to_string();
-    let writer = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        const BATCH: usize = 200;
-        let conn = open_state_db(&db_for_writer).map_err(|e| e.to_string())?;
-        let mut batch: Vec<ExecutedEngineOp> = Vec::with_capacity(BATCH);
-        let flush = |batch: &mut Vec<ExecutedEngineOp>| -> Result<(), String> {
-            for state in batch.drain(..) {
-                match state {
-                    ExecutedEngineOp::Uploaded {
-                        rel_path,
-                        local_size,
-                        local_mtime,
-                        remote_size,
-                        remote_mtime_ms,
-                        remote_etag,
-                        ..
-                    }
-                    | ExecutedEngineOp::Downloaded {
-                        rel_path,
-                        local_size,
-                        local_mtime,
-                        remote_size,
-                        remote_mtime_ms,
-                        remote_etag,
-                        ..
-                    }
-                    | ExecutedEngineOp::ConflictResolved {
-                        rel_path,
-                        local_size,
-                        local_mtime,
-                        remote_size,
-                        remote_mtime_ms,
-                        remote_etag,
-                        ..
-                    } => {
-                        upsert_synced_state(
-                            &conn,
-                            &pair_for_writer,
-                            &rel_path,
-                            local_size,
-                            local_mtime,
-                            remote_size,
-                            remote_mtime_ms,
-                            remote_etag.as_deref(),
-                        )
-                        .map_err(|e| e.to_string())?;
-                    }
-                    ExecutedEngineOp::DeletedLocal { rel_path }
-                    | ExecutedEngineOp::DeletedRemote { rel_path } => {
-                        delete_file_state(&conn, &pair_for_writer, &rel_path)
-                            .map_err(|e| e.to_string())?;
-                    }
-                }
-            }
-            Ok(())
-        };
-        while let Some(item) = state_rx.blocking_recv() {
-            batch.push(item);
-            if batch.len() >= BATCH {
-                flush(&mut batch)?;
-            }
-        }
-        if !batch.is_empty() {
-            flush(&mut batch)?;
-        }
-        Ok(())
-    });
+    let conn = Arc::new(std::sync::Mutex::new(
+        open_state_db(db_path).map_err(|e| e.to_string())?,
+    ));
     let files_total = ops.len();
     let bytes_total: u64 = ops
         .iter()
@@ -1294,7 +1341,6 @@ async fn execute_transfer_ops(
         let d_drv = Arc::clone(&dst_driver);
         let pool_c = pool.clone();
         let tx_c = progress_tx.clone();
-        let state_tx_c = state_tx.clone();
         let pair_id_c = pair_id.to_string();
         let files_done_c = Arc::clone(&files_done);
         let bytes_done_c = Arc::clone(&bytes_done);
@@ -1464,7 +1510,6 @@ async fn execute_transfer_ops(
                 | ExecutedEngineOp::ConflictResolved { bytes, .. } => *bytes,
                 _ => 0,
             };
-            let _ = state_tx_c.send(result.clone());
             let done_cnt = files_done_c.fetch_add(1, Ordering::Relaxed) + 1;
             let done_b = bytes_done_c.fetch_add(op_bytes, Ordering::Relaxed) + op_bytes;
             if let Some(tx) = &tx_c {
@@ -1481,22 +1526,29 @@ async fn execute_transfer_ops(
         });
     }
 
-    let mut out = Vec::with_capacity(join_set.len());
+    const SAVE_BATCH: usize = 200;
+    let mut counts = TransferCounts::default();
+    let mut pending: Vec<ExecutedEngineOp> = Vec::new();
     let mut errors = Vec::new();
     while let Some(res) = join_set.join_next().await {
         match res {
-            Ok(Ok(item)) => out.push(item),
+            Ok(Ok(state)) => {
+                counts.add(&state);
+                pending.push(state);
+            }
             Ok(Err(err)) => errors.push(err),
             Err(join_err) => errors.push(format!("sync worker panicked: {join_err}")),
         }
+        if pending.len() >= SAVE_BATCH {
+            if let Err(err) = flush_states(&conn, pair_id, &mut pending).await {
+                warn!(pair = %pair_id, error = %err, "Could not save file states");
+            }
+        }
     }
-    drop(state_tx);
-    match writer.await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => warn!(pair = %pair_id, error = %err, "Could not save file states"),
-        Err(err) => warn!(pair = %pair_id, error = %err, "State writer panicked"),
+    if let Err(err) = flush_states(&conn, pair_id, &mut pending).await {
+        warn!(pair = %pair_id, error = %err, "Could not save file states");
     }
-    (out, errors)
+    Ok((counts, errors))
 }
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
