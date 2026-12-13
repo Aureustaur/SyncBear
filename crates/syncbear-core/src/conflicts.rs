@@ -120,7 +120,7 @@ impl BulkConflictChoice {
 pub fn has_client_conflict_suffix(rel_path: &str) -> bool {
     const MARK: &str = " (conflicted copy ";
     let name = rel_path
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or(rel_path);
     let Some(start) = name.rfind(MARK) else {

@@ -178,17 +178,17 @@ async fn conflict_op(
     now: u64,
     pool: Option<&BufferPool>,
 ) -> EngineOp {
-    if let Some(pool) = pool {
-        if same_content(src_drv, dst_drv, src, dst, pool).await {
-            return EngineOp::RefreshBaseline {
-                rel_path: rel.to_string(),
-                local_size: src.size,
-                local_mtime: src.mtime_ms / 1000,
-                remote_size: dst.size,
-                remote_mtime_ms: dst.mtime_ms,
-                remote_etag: dst.etag.clone(),
-            };
-        }
+    if let Some(pool) = pool
+        && same_content(src_drv, dst_drv, src, dst, pool).await
+    {
+        return EngineOp::RefreshBaseline {
+            rel_path: rel.to_string(),
+            local_size: src.size,
+            local_mtime: src.mtime_ms / 1000,
+            remote_size: dst.size,
+            remote_mtime_ms: dst.mtime_ms,
+            remote_etag: dst.etag.clone(),
+        };
     }
     EngineOp::ConflictCopyAndSync {
         rel_path: rel.to_string(),
@@ -1314,6 +1314,7 @@ async fn flush_states(
     .map_err(|e| format!("state write task panicked: {e}"))?
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_transfer_ops(
     pair_id: &str,
     db_path: &Path,
@@ -1554,10 +1555,10 @@ async fn execute_transfer_ops(
             Ok(Err(err)) => errors.push(err),
             Err(join_err) => errors.push(format!("sync worker panicked: {join_err}")),
         }
-        if pending.len() >= SAVE_BATCH {
-            if let Err(err) = flush_states(&conn, pair_id, &mut pending).await {
-                warn!(pair = %pair_id, error = %err, "Could not save file states");
-            }
+        if pending.len() >= SAVE_BATCH
+            && let Err(err) = flush_states(&conn, pair_id, &mut pending).await
+        {
+            warn!(pair = %pair_id, error = %err, "Could not save file states");
         }
     }
     if let Err(err) = flush_states(&conn, pair_id, &mut pending).await {

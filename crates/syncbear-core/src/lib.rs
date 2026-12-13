@@ -1124,7 +1124,7 @@ pub fn validate_memory_cap(
     hard_mb: u64,
     swap_mb: u64,
 ) -> std::result::Result<(), String> {
-    if soft_mb < MEMORY_SOFT_FLOOR_MB || soft_mb > MEMORY_HARD_CEILING_MB {
+    if !(MEMORY_SOFT_FLOOR_MB..=MEMORY_HARD_CEILING_MB).contains(&soft_mb) {
         return Err(format!(
             "the soft limit must be between {MEMORY_SOFT_FLOOR_MB} and {MEMORY_HARD_CEILING_MB} MB"
         ));
@@ -1281,6 +1281,9 @@ pub fn apply_memory_cap(
 }
 
 /// Read one cgroup memory limit in MB. `max` means no limit and reads as 0.
+/// Only the Linux cgroup reader and its tests call it, so other targets see it
+/// as unused.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_memory_limit_mb(raw: &str) -> Option<u64> {
     let raw = raw.trim();
     if raw == "max" {
