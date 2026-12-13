@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-13
+
+### Fixed
+
+- **Unbounded SQLite cache and WAL growth:** `open_state_db` now caps the SQLite page cache at 16 MB (`cache_size = -16000`), caps the WAL file at 32 MB (`journal_size_limit = 33554432`), and enables automatic checkpointing (`wal_autocheckpoint = 1000`). On large trees, an uncapped WAL and page cache pushed memory past the 2 GB soft limit and stalled the process in kernel reclaim.
+- **High UI-thread CPU during syncs:** `prog_task` in `runner.rs` now throttles `ctx.request_repaint()` calls to 200 ms (5 Hz) instead of repainting on every finished file event.
+- **Continuous 60+ FPS redraws on active progress bars:** disabled `egui::ProgressBar::animate` in `main.rs`, which forced constant frame redraws even when the window was minimized to the tray.
+
 ## [1.2.0] - 2026-12-13
 
 ### Added
