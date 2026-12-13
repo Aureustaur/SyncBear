@@ -158,6 +158,111 @@ fn entries_identical(src: &FileEntry, dst: &FileEntry) -> bool {
     src.size == dst.size && (src.mtime_ms / 1000 - dst.mtime_ms / 1000).abs() <= 2
 }
 
+/// The op for a file that changed on both sides.
+///
+/// A conflict copy costs the user time, so make one only when the two files
+/// really differ. Equal content just records the state and leaves the pair
+/// alone. A preview makes no network calls, so it keeps the conflict.
+#[allow(clippy::too_many_arguments)]
+async fn conflict_op(
+    src_drv: &dyn StorageDriver,
+    dst_drv: &dyn StorageDriver,
+    rel: &str,
+    src: &FileEntry,
+    dst: &FileEntry,
+    winner_is_src: bool,
+    now: u64,
+    pool: &BufferPool,
+    preview: bool,
+) -> EngineOp {
+    if !preview && same_content(src_drv, dst_drv, src, dst, pool).await {
+        return EngineOp::RefreshBaseline {
+            rel_path: rel.to_string(),
+            local_size: src.size,
+            local_mtime: src.mtime_ms / 1000,
+            remote_size: dst.size,
+            remote_mtime_ms: dst.mtime_ms,
+            remote_etag: dst.etag.clone(),
+        };
+    }
+    EngineOp::ConflictCopyAndSync {
+        rel_path: rel.to_string(),
+        winner_is_src,
+        src_entry: src.clone(),
+        dst_entry: dst.clone(),
+        conflict_rel: conflict_rel_for(rel, now),
+    }
+}
+
+/// True when both sides read as the same bytes.
+///
+/// A remote side is fetched to a temporary file first, so the check costs one
+/// read per side. It runs only where a conflict copy would be made.
+async fn same_content(
+    src_drv: &dyn StorageDriver,
+    dst_drv: &dyn StorageDriver,
+    src: &FileEntry,
+    dst: &FileEntry,
+    pool: &BufferPool,
+) -> bool {
+    if src.size != dst.size || src.size < 0 {
+        return false;
+    }
+    let (src_path, src_tmp) = match materialize_from_driver(src_drv, src, pool).await {
+        Ok(side) => side,
+        Err(err) => {
+            warn!(rel = %src.rel_path, error = %err, "Could not read a file to compare it");
+            return false;
+        }
+    };
+    let (dst_path, dst_tmp) = match materialize_from_driver(dst_drv, dst, pool).await {
+        Ok(side) => side,
+        Err(err) => {
+            warn!(rel = %dst.rel_path, error = %err, "Could not read a file to compare it");
+            if let Some(tmp) = src_tmp {
+                let _ = tokio::fs::remove_file(tmp).await;
+            }
+            return false;
+        }
+    };
+    let same = files_equal(&src_path, &dst_path).await;
+    if let Some(tmp) = src_tmp {
+        let _ = tokio::fs::remove_file(tmp).await;
+    }
+    if let Some(tmp) = dst_tmp {
+        let _ = tokio::fs::remove_file(tmp).await;
+    }
+    same
+}
+
+/// Compare two local files in 64 KiB steps and stop at the first difference.
+async fn files_equal(a: &Path, b: &Path) -> bool {
+    use tokio::io::AsyncReadExt;
+    const STEP: usize = 64 * 1024;
+    let (mut fa, mut fb) = match (tokio::fs::File::open(a).await, tokio::fs::File::open(b).await) {
+        (Ok(fa), Ok(fb)) => (fa, fb),
+        _ => return false,
+    };
+    let mut buf_a = vec![0u8; STEP];
+    let mut buf_b = vec![0u8; STEP];
+    loop {
+        let n = match fa.read(&mut buf_a).await {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        let m = match fb.read(&mut buf_b).await {
+            Ok(m) => m,
+            Err(_) => return false,
+        };
+        if n != m || buf_a[..n] != buf_b[..m] {
+            return false;
+        }
+        if n == 0 {
+            return true;
+        }
+    }
+}
+
 /// The relative path of a new conflict copy, always with `/` separators.
 ///
 /// A path built on Windows carries `\`, and the sync layer rejects that.
@@ -242,7 +347,8 @@ pub async fn preview_sync_pair_async_with_guard(
     pair: &SyncPair,
     guard: &DeleteGuardConfig,
 ) -> Result<SyncPlanPreview, String> {
-    let planned = plan_pair_ops(db_path, pair, true, None).await?;
+    let pool = BufferPool::from_budget(&RamBudget::default())?;
+    let planned = plan_pair_ops(db_path, pair, true, None, &pool).await?;
     let (filtered_ops, mut report) = apply_delete_guard(planned.transfer_ops, planned.report, guard);
     let mut preview = SyncPlanPreview {
         pair_id: pair.id.clone(),
@@ -311,7 +417,7 @@ pub async fn run_sync_pair_async_with_scan(
     progress_tx: Option<mpsc::UnboundedSender<SyncProgress>>,
     scan: Arc<ScanCounter>,
 ) -> Result<SyncReport, String> {
-    let planned = plan_pair_ops(db_path, pair, false, Some(scan)).await?;
+    let planned = plan_pair_ops(db_path, pair, false, Some(scan), pool).await?;
     if planned.report.paused_reason.is_some() {
         return Ok(planned.report);
     }
@@ -675,6 +781,7 @@ async fn plan_pair_ops(
     pair: &SyncPair,
     read_only_db: bool,
     scan: Option<Arc<ScanCounter>>,
+    pool: &BufferPool,
 ) -> Result<PlannedPair, String> {
     let mut report = SyncReport {
         pair_id: pair.id.clone(),
@@ -811,27 +918,43 @@ async fn plan_pair_ops(
                                 src_existing: Some(s.clone()),
                             });
                         } else if d_mod && s_mod {
-                            let conflict_rel = conflict_rel_for(rel, now);
-                            ops.push(EngineOp::ConflictCopyAndSync {
-                                rel_path: rel.to_string(),
-                                winner_is_src: false,
-                                src_entry: s.clone(),
-                                dst_entry: d.clone(),
-                                conflict_rel,
-                            });
+                            let op = conflict_op(
+                                &**src_driver,
+                                &**dst_driver,
+                                rel,
+                                s,
+                                d,
+                                false,
+                                now,
+                                pool,
+                                read_only_db,
+                            )
+                            .await;
+                            if matches!(op, EngineOp::RefreshBaseline { .. }) {
+                                report.skipped += 1;
+                            }
+                            ops.push(op);
                         } else {
                             report.skipped += 1;
                         }
                     }
                     (SyncDirection::DownloadOnly, None) => {
-                        let conflict_rel = conflict_rel_for(rel, now);
-                        ops.push(EngineOp::ConflictCopyAndSync {
-                            rel_path: rel.to_string(),
-                            winner_is_src: false,
-                            src_entry: s.clone(),
-                            dst_entry: d.clone(),
-                            conflict_rel,
-                        });
+                        let op = conflict_op(
+                            &**src_driver,
+                            &**dst_driver,
+                            rel,
+                            s,
+                            d,
+                            false,
+                            now,
+                            pool,
+                            read_only_db,
+                        )
+                        .await;
+                        if matches!(op, EngineOp::RefreshBaseline { .. }) {
+                            report.skipped += 1;
+                        }
+                        ops.push(op);
                     }
                     (SyncDirection::Bidirectional, Some(b)) => {
                         let s_mod = !matches_src_baseline(s, b);
@@ -848,27 +971,43 @@ async fn plan_pair_ops(
                                 src_existing: Some(s.clone()),
                             }),
                             (true, true) => {
-                                let conflict_rel = conflict_rel_for(rel, now);
-                                ops.push(EngineOp::ConflictCopyAndSync {
-                                    rel_path: rel.to_string(),
-                                    winner_is_src: s.mtime_ms >= d.mtime_ms,
-                                    src_entry: s.clone(),
-                                    dst_entry: d.clone(),
-                                    conflict_rel,
-                                });
+                                let op = conflict_op(
+                                    &**src_driver,
+                                    &**dst_driver,
+                                    rel,
+                                    s,
+                                    d,
+                                    s.mtime_ms >= d.mtime_ms,
+                                    now,
+                                    pool,
+                                    read_only_db,
+                                )
+                                .await;
+                                if matches!(op, EngineOp::RefreshBaseline { .. }) {
+                                    report.skipped += 1;
+                                }
+                                ops.push(op);
                             }
                             (false, false) => report.skipped += 1,
                         }
                     }
                     (SyncDirection::Bidirectional, None) => {
-                        let conflict_rel = conflict_rel_for(rel, now);
-                        ops.push(EngineOp::ConflictCopyAndSync {
-                            rel_path: rel.to_string(),
-                            winner_is_src: s.mtime_ms >= d.mtime_ms,
-                            src_entry: s.clone(),
-                            dst_entry: d.clone(),
-                            conflict_rel,
-                        });
+                        let op = conflict_op(
+                            &**src_driver,
+                            &**dst_driver,
+                            rel,
+                            s,
+                            d,
+                            s.mtime_ms >= d.mtime_ms,
+                            now,
+                            pool,
+                            read_only_db,
+                        )
+                        .await;
+                        if matches!(op, EngineOp::RefreshBaseline { .. }) {
+                            report.skipped += 1;
+                        }
+                        ops.push(op);
                     }
                 }
             }
@@ -1485,6 +1624,77 @@ mod tests {
         };
         let err = run_sync_pair(&db, &dbx_pair, &RamBudget::default()).unwrap_err();
         assert!(err.contains("Dropbox driver not yet configured"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Set a file's change time, so two copies can differ there.
+    fn set_mtime(path: &Path, secs: u64) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    fn conflict_copies(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("syncbear-conflict"))
+            .count()
+    }
+
+    #[test]
+    fn same_content_and_different_times_is_not_a_conflict() {
+        let root = std::env::temp_dir().join(format!(
+            "syncbear-same-content-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let db = root.join("state.db");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        // The same bytes on both sides, with change times a month apart.
+        // This is the LICENSE case from the real tree.
+        std::fs::write(src.join("LICENSE"), b"same license text").unwrap();
+        std::fs::write(dst.join("LICENSE"), b"same license text").unwrap();
+        set_mtime(&src.join("LICENSE"), 1_766_000_000);
+        set_mtime(&dst.join("LICENSE"), 1_763_000_000);
+
+        let pair = SyncPair {
+            id: "same-1".into(),
+            name: "Same content".into(),
+            enabled: true,
+            direction: SyncDirection::Bidirectional,
+            source: Endpoint::Local { path: src.clone() },
+            target: Endpoint::Local { path: dst.clone() },
+            db_path_override: None,
+            ignore_patterns: vec![],
+            excluded_paths: vec![],
+            poll_interval_secs: 60,
+            start_on_launch: true,
+        };
+
+        let r1 = run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
+        assert_eq!(r1.conflicts, 0, "equal content must not make a conflict");
+        assert_eq!(conflict_copies(&src), 0, "no conflict copy may be written");
+        assert_eq!(conflict_copies(&dst), 0, "no conflict copy may be written");
+
+        // The same size with different bytes still makes one conflict copy.
+        std::fs::write(src.join("diff.txt"), b"left").unwrap();
+        std::fs::write(dst.join("diff.txt"), b"rght").unwrap();
+        set_mtime(&src.join("diff.txt"), 1_766_000_000);
+        set_mtime(&dst.join("diff.txt"), 1_763_000_000);
+
+        let r2 = run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
+        assert_eq!(r2.conflicts, 1, "different content must make a conflict");
+        assert_eq!(
+            conflict_copies(&src) + conflict_copies(&dst),
+            1,
+            "one conflict copy is expected"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
