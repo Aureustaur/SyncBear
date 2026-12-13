@@ -763,6 +763,9 @@ pub fn open_state_db(db_path: &Path) -> Result<Connection> {
         PRAGMA synchronous = NORMAL;
         PRAGMA temp_store = FILE;
         PRAGMA busy_timeout = 5000;
+        PRAGMA cache_size = -16000;
+        PRAGMA journal_size_limit = 33554432;
+        PRAGMA wal_autocheckpoint = 1000;
         CREATE TABLE IF NOT EXISTS schema_version (
             version INTEGER NOT NULL PRIMARY KEY
         );

@@ -932,7 +932,7 @@ impl SyncBearGui {
                     ui.add(
                         egui::ProgressBar::new(feedback.frac)
                             .fill(tone)
-                            .animate(feedback.animating)
+                            .animate(false)
                             .desired_height(8.0),
                     );
 

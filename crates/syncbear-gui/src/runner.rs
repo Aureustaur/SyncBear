@@ -1479,12 +1479,17 @@ async fn execute_pair_with_status(
     let status_tx_prog = status_tx.clone();
     let ctx_prog = ctx.clone();
     let prog_task = tokio::spawn(async move {
+        let mut last_repaint = Instant::now() - Duration::from_secs(1);
         while let Some(prog) = prog_rx.recv().await {
             status_tx_prog.send_modify(|s| {
                 s.active_progress.insert(prog.pair_id.clone(), prog);
             });
-            ctx_prog.request_repaint();
+            if last_repaint.elapsed() >= Duration::from_millis(200) {
+                last_repaint = Instant::now();
+                ctx_prog.request_repaint();
+            }
         }
+        ctx_prog.request_repaint();
     });
 
     // Progress events only arrive per finished file, so sample the pool for
