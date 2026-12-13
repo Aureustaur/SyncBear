@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-13
+
+### Added
+
+- **A memory cap you can set:** Settings has a card with three sliders, for the soft limit, the hard limit and the swap limit. It shows the recommended values and the reason for them, the live value the kernel reports, and an **Apply cap** button. The saved values come back at every start, so the sliders and the real cap cannot disagree. The cap is applied through `systemctl --user set-property` when the app runs as a service, and through the app's own cgroup when it is started another way, so the button works in both cases. The install script sets 2 GB soft, 3 GB hard and 1 GB swap.
+- **Resolve all conflicts at once:** the Conflicts tab has a **Resolve all** card with six rules: keep all originals, keep all conflict copies, keep all newest, keep all largest, keep all smallest, or keep both. Each rule asks for a second click, shows what it will do, and shows a progress bar while a long batch runs. A batch that fails on some files is logged as an error, with the failed count and the file names.
+
+### Changed
+
+- **A scan holds less of the tree:** the local file map is filled in place, the path keys are borrowed instead of copied, and no absolute path is kept per file. The server folders are read 8 at a time and saved, so the next scan reads only the folders that changed. On a test tree of 780,000 files the older build peaked at 1.7 GB in a scan.
+- **Fewer conflict copies:**
+  - A conflict copy is never synced, whether SyncBear made it or the Nextcloud client made it. A copy on a real tree was uploaded and then clashed with its own copy, which made a copy of a copy.
+  - No conflict copy is made when the two files hold the same bytes. The app reads both sides and stops at the first different byte, so a file with the same content and a different change time is left alone and its state is recorded.
+  - Each finished file saves its state at once, in batches of 200 inside one transaction. A restart, a stop or an out-of-memory kill in the middle of a run no longer makes the finished files look new, which was the main source of new conflicts.
+- **The preview reads no file content:** a preview lists the conflict candidates with the same size on both sides under **Same size**, because only those can turn out to be equal. The sync itself reads them and makes no copy when the bytes match.
+- **One save path:** the states of transfers and of the files that are already in sync are written by one writer, and each batch is one database transaction instead of a commit per file.
+
+### Fixed
+
+- **A partly failed batch was logged as a success:** the error list was emptied before the level was chosen, so a batch with failed files showed the success level. The failure count is now taken first.
+- **Conflict copies were synced as normal files:** a copy had no record and was uploaded, and the next clash made a copy of a copy.
+
 ## [1.1.0] - 2026-12-10
 
 ### Added
