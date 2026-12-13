@@ -213,6 +213,15 @@ impl RateTracker {
     }
 }
 
+/// How far a "Resolve all" batch has come, so the window can show it working.
+#[derive(Debug, Clone, Default)]
+pub struct BulkResolveProgress {
+    pub total: usize,
+    pub done: usize,
+    /// The conflict file the batch is busy with now.
+    pub current: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RunnerSnapshot {
     pub global_paused: bool,
@@ -232,6 +241,8 @@ pub struct RunnerSnapshot {
     pub auth_result: Option<Result<String, String>>,
     pub nc_login_info: Option<(String, String)>,
     pub conflicts: Vec<ConflictRecord>,
+    /// `Some` while a "Resolve all" batch runs.
+    pub bulk_resolve: Option<BulkResolveProgress>,
     pub preview: PreviewState,
     /// Keyring answers per account key, filled on a worker thread.
     pub account_secrets: HashMap<String, accounts::SecretState>,
@@ -279,6 +290,10 @@ pub enum RunnerCommand {
     ResolveConflict {
         record: ConflictRecord,
         resolution: ConflictResolution,
+    },
+    /// Resolve many conflicts at once, with the choice already made for each.
+    ResolveConflicts {
+        items: Vec<(ConflictRecord, ConflictResolution)>,
     },
     NextcloudLoginV2 {
         base_url: String,
@@ -1065,6 +1080,88 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                     });
                                     refresh_conflicts(&cfg_clone, &status_tx, &ctx).await;
                                 }
+                                Some(RunnerCommand::ResolveConflicts { items }) => {
+                                    let move_to_trash = {
+                                        let cfg = cfg_clone.read().expect("cfg lock");
+                                        cfg.delete_guard.policy != DeletePolicy::PermanentDelete
+                                    };
+                                    let count = items.len();
+                                    let pair_name = items
+                                        .first()
+                                        .map(|(rec, _)| rec.pair_name.clone())
+                                        .unwrap_or_default();
+                                    // Show the batch at once, so the window does not
+                                    // look stuck while the files are moved.
+                                    status_tx.send_modify(|s| {
+                                        s.bulk_resolve = Some(BulkResolveProgress {
+                                            total: count,
+                                            done: 0,
+                                            current: "starting".into(),
+                                        });
+                                    });
+                                    ctx.request_repaint();
+                                    let progress = status_tx.clone();
+                                    let progress_ctx = ctx.clone();
+                                    // One long disk job, so the window keeps drawing.
+                                    let (resolved, errors) =
+                                        tokio::task::spawn_blocking(move || {
+                                            let mut resolved = 0usize;
+                                            let mut errors = Vec::new();
+                                            for (idx, (record, resolution)) in
+                                                items.into_iter().enumerate()
+                                            {
+                                                let current = record.conflict_rel_path.clone();
+                                                match resolve_conflict(
+                                                    &record,
+                                                    resolution,
+                                                    move_to_trash,
+                                                ) {
+                                                    Ok(_) => resolved += 1,
+                                                    Err(err) => errors.push(format!(
+                                                        "{}: {err}",
+                                                        record.conflict_rel_path
+                                                    )),
+                                                }
+                                                let done = idx + 1;
+                                                // Twenty steps are enough for a long
+                                                // batch; the last one is always sent.
+                                                if done == count || done % 20 == 0 {
+                                                    progress.send_modify(|s| {
+                                                        s.bulk_resolve =
+                                                            Some(BulkResolveProgress {
+                                                                total: count,
+                                                                done,
+                                                                current,
+                                                            });
+                                                    });
+                                                    progress_ctx.request_repaint();
+                                                }
+                                            }
+                                            (resolved, errors)
+                                        })
+                                        .await
+                                        .unwrap_or_else(|err| {
+                                            (
+                                                0,
+                                                vec![format!(
+                                                    "conflict resolution task panicked: {err}"
+                                                )],
+                                            )
+                                        });
+                                    let (level, msg) =
+                                        bulk_resolve_outcome(resolved, count, &errors);
+                                    status_tx.send_modify(|s| {
+                                        s.bulk_resolve = None;
+                                        s.last_global_msg = msg.clone();
+                                        push_activity(
+                                            &mut s.activity_log,
+                                            &pair_name,
+                                            level,
+                                            msg,
+                                        );
+                                    });
+                                    refresh_conflicts(&cfg_clone, &status_tx, &ctx).await;
+                                }
                                 Some(RunnerCommand::Shutdown) | None => {
                                     break;
                                 }
@@ -1523,6 +1620,32 @@ async fn refresh_conflicts(
     ctx.request_repaint();
 }
 
+/// The activity line and level for a finished "Resolve all" batch.
+///
+/// The failure count is taken first, so a batch with one failed file is never
+/// logged as a success. Joining the details must not empty the list.
+fn bulk_resolve_outcome(
+    resolved: usize,
+    count: usize,
+    errors: &[String],
+) -> (PairRunState, String) {
+    let failed = errors.len();
+    if failed == 0 {
+        (
+            PairRunState::Synced,
+            format!("Resolved {resolved} of {count} conflicts"),
+        )
+    } else {
+        (
+            PairRunState::Error,
+            format!(
+                "Resolved {resolved} of {count} conflicts. {failed} failed: {}",
+                errors.join("; ")
+            ),
+        )
+    }
+}
+
 fn push_activity(
     activity_log: &mut VecDeque<ActivityEntry>,
     pair_name: &str,
@@ -1723,5 +1846,27 @@ mod stamp_tests {
     #[test]
     fn an_unexpected_stamp_is_kept() {
         assert_eq!(human_stamp("now"), "now");
+    }
+}
+
+#[cfg(test)]
+mod bulk_outcome_tests {
+    use super::{bulk_resolve_outcome, PairRunState};
+
+    #[test]
+    fn a_partly_failed_batch_is_logged_as_an_error() {
+        let errors = vec!["a.txt: Conflict file gone".to_string()];
+        let (level, msg) = bulk_resolve_outcome(2, 3, &errors);
+        assert_eq!(level, PairRunState::Error);
+        assert!(msg.contains("Resolved 2 of 3 conflicts"), "{msg}");
+        assert!(msg.contains("1 failed"), "{msg}");
+        assert!(msg.contains("a.txt: Conflict file gone"), "{msg}");
+    }
+
+    #[test]
+    fn a_clean_batch_is_logged_as_a_success() {
+        let (level, msg) = bulk_resolve_outcome(3, 3, &[]);
+        assert_eq!(level, PairRunState::Synced);
+        assert_eq!(msg, "Resolved 3 of 3 conflicts");
     }
 }

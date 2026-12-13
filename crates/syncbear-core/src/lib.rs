@@ -10,7 +10,7 @@ pub mod update_check;
 pub mod watcher;
 
 pub use conflicts::{
-    parse_conflict_filename, resolve_conflict, scan_pair_conflicts,
+    parse_conflict_filename, resolve_conflict, scan_pair_conflicts, BulkConflictChoice,
     ConflictRecord, ConflictResolution,
 };
 

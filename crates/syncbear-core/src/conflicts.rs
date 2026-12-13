@@ -26,6 +26,92 @@ pub struct ConflictRecord {
     pub stamp: String,
 }
 
+/// A rule that resolves many conflicts at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkConflictChoice {
+    /// Keep the file at the normal path.
+    Original,
+    /// Keep the `.syncbear-conflict-*` copy.
+    ConflictCopy,
+    /// Keep the file with the later change time.
+    Newest,
+    /// Keep the larger file.
+    Largest,
+    /// Keep the smaller file.
+    Smallest,
+    /// Keep both files.
+    Both,
+}
+
+impl BulkConflictChoice {
+    /// Every choice, in the order the window shows them.
+    pub fn all() -> [Self; 6] {
+        [
+            Self::Original,
+            Self::ConflictCopy,
+            Self::Newest,
+            Self::Largest,
+            Self::Smallest,
+            Self::Both,
+        ]
+    }
+
+    /// The name the window shows on the button.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Keep all originals",
+            Self::ConflictCopy => "Keep all conflict copies",
+            Self::Newest => "Keep all newest",
+            Self::Largest => "Keep all largest",
+            Self::Smallest => "Keep all smallest",
+            Self::Both => "Keep both on all",
+        }
+    }
+
+    /// One line that says what this rule does, for the confirm step.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Original => {
+                "keeps the file at the normal path and removes the conflict copies"
+            }
+            Self::ConflictCopy => "replaces the file at the normal path with each conflict copy",
+            Self::Newest => "keeps the file with the later change time",
+            Self::Largest => "keeps the larger file",
+            Self::Smallest => "keeps the smaller file",
+            Self::Both => "keeps both files, and the copies get clear names",
+        }
+    }
+
+    /// The resolution for one conflict.
+    ///
+    /// When the original file is gone, the copy is the only file left, so it
+    /// wins for every rule. A tie keeps the file at the normal path.
+    pub fn resolution_for(self, record: &ConflictRecord) -> ConflictResolution {
+        let keep_copy = match self {
+            Self::Original => false,
+            Self::ConflictCopy => true,
+            Self::Both => return ConflictResolution::KeepBoth,
+            Self::Newest => match record.original_mtime_secs {
+                Some(original) => record.conflict_mtime_secs > original,
+                None => true,
+            },
+            Self::Largest => match record.original_size {
+                Some(original) => record.conflict_size > original,
+                None => true,
+            },
+            Self::Smallest => match record.original_size {
+                Some(original) => record.conflict_size < original,
+                None => true,
+            },
+        };
+        if keep_copy {
+            ConflictResolution::KeepConflictCopy
+        } else {
+            ConflictResolution::KeepOriginal
+        }
+    }
+}
+
 fn is_valid_stamp(stamp: &str) -> bool {
     let bytes = stamp.as_bytes();
     if bytes.len() != 15 || bytes[8] != b'-' {
@@ -313,6 +399,79 @@ mod tests {
             parse_conflict_filename("bad.syncbear-conflict-notastamp.txt"),
             None
         );
+    }
+
+    fn record(conflict_size: u64, original_size: Option<u64>, conflict_mtime: i64, original_mtime: Option<i64>) -> ConflictRecord {
+        ConflictRecord {
+            pair_id: "p".into(),
+            pair_name: "P".into(),
+            conflict_rel_path: "a.syncbear-conflict-20261209-100000.txt".into(),
+            original_rel_path: "a.txt".into(),
+            conflict_abs_path: PathBuf::from("/tmp/a-conflict.txt"),
+            original_abs_path: PathBuf::from("/tmp/a.txt"),
+            conflict_size,
+            original_size,
+            conflict_mtime_secs: conflict_mtime,
+            original_mtime_secs: original_mtime,
+            stamp: "20261209-100000".into(),
+        }
+    }
+
+    #[test]
+    fn bulk_choices_pick_the_file_they_promise() {
+        // Copy is 300 bytes and newer; original is 100 bytes and older.
+        let rec = record(300, Some(100), 2_000, Some(1_000));
+        assert_eq!(
+            BulkConflictChoice::Original.resolution_for(&rec),
+            ConflictResolution::KeepOriginal
+        );
+        assert_eq!(
+            BulkConflictChoice::ConflictCopy.resolution_for(&rec),
+            ConflictResolution::KeepConflictCopy
+        );
+        assert_eq!(
+            BulkConflictChoice::Both.resolution_for(&rec),
+            ConflictResolution::KeepBoth
+        );
+        assert_eq!(
+            BulkConflictChoice::Newest.resolution_for(&rec),
+            ConflictResolution::KeepConflictCopy
+        );
+        assert_eq!(
+            BulkConflictChoice::Largest.resolution_for(&rec),
+            ConflictResolution::KeepConflictCopy
+        );
+        assert_eq!(
+            BulkConflictChoice::Smallest.resolution_for(&rec),
+            ConflictResolution::KeepOriginal
+        );
+
+        // A tie keeps the file at the normal path.
+        let tie = record(100, Some(100), 1_000, Some(1_000));
+        assert_eq!(
+            BulkConflictChoice::Newest.resolution_for(&tie),
+            ConflictResolution::KeepOriginal
+        );
+        assert_eq!(
+            BulkConflictChoice::Smallest.resolution_for(&tie),
+            ConflictResolution::KeepOriginal
+        );
+
+        // With the original gone, the copy is the only file left.
+        let alone = record(100, None, 1_000, None);
+        for choice in BulkConflictChoice::all() {
+            if choice == BulkConflictChoice::Original {
+                continue;
+            }
+            if choice == BulkConflictChoice::Both {
+                continue;
+            }
+            assert_eq!(
+                choice.resolution_for(&alone),
+                ConflictResolution::KeepConflictCopy,
+                "{choice:?} must keep the only file left"
+            );
+        }
     }
 
     #[test]

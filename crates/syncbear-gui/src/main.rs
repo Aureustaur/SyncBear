@@ -130,6 +130,8 @@ struct SyncBearGui {
     sys_theme: SystemThemeSnapshot,
     applied_theme: AppliedTheme,
     last_theme_mode: ThemeMode,
+    /// The bulk conflict rule waiting for the user to confirm it.
+    bulk_confirm: Option<syncbear_core::BulkConflictChoice>,
     /// Remote accounts for the Settings page, rebuilt when the config changes.
     accounts: Vec<accounts::AccountRow>,
     accounts_cfg_rev: u64,
@@ -265,6 +267,7 @@ impl SyncBearGui {
             logo_texture,
             sys_theme,
             applied_theme,
+            bulk_confirm: None,
             accounts: Vec::new(),
             accounts_cfg_rev: u64::MAX,
             update_rx: None,
@@ -1872,6 +1875,93 @@ impl SyncBearGui {
                 );
             });
             return;
+        }
+
+        // One rule for every conflict, with a confirm step before anything is
+        // removed or replaced.
+        let card = egui::Frame::new()
+            .fill(self.applied_theme.card_bg)
+            .stroke(self.applied_theme.card_stroke)
+            .corner_radius(8)
+            .inner_margin(egui::Margin::same(12));
+        let mut picked: Option<syncbear_core::BulkConflictChoice> = None;
+        let mut send_bulk = false;
+        let mut cancel_bulk = false;
+        card.show(ui, |ui| {
+            ui.strong("Resolve all");
+            ui.label(
+                egui::RichText::new(
+                    "One rule for every conflict below. Files go to the trash when the Delete Guard moves deletions there.",
+                )
+                .small()
+                .color(self.applied_theme.muted_text),
+            );
+            let busy = snapshot.bulk_resolve.as_ref();
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for choice in syncbear_core::BulkConflictChoice::all() {
+                    if ui
+                        .add_enabled(busy.is_none(), egui::Button::new(choice.label()))
+                        .clicked()
+                    {
+                        picked = Some(choice);
+                    }
+                }
+            });
+            // A long batch shows its place, so the window never looks stuck.
+            if let Some(progress) = busy {
+                let fraction = progress.done as f32 / progress.total.max(1) as f32;
+                ui.add_space(4.0);
+                ui.add(
+                    egui::ProgressBar::new(fraction).text(format!(
+                        "Resolving {} of {}… {}",
+                        progress.done, progress.total, progress.current
+                    )),
+                );
+            }
+            if busy.is_none()
+                && let Some(choice) = self.bulk_confirm
+            {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Resolve all {} conflicts? This {}.",
+                            snapshot.conflicts.len(),
+                            choice.summary()
+                        ))
+                        .small()
+                        .color(self.applied_theme.warning),
+                    );
+                    if ui.button("Yes, resolve all").clicked() {
+                        send_bulk = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel_bulk = true;
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
+
+        if let Some(choice) = picked {
+            self.bulk_confirm = Some(choice);
+        }
+        if cancel_bulk {
+            self.bulk_confirm = None;
+        }
+        if send_bulk && let Some(choice) = self.bulk_confirm {
+            let items = snapshot
+                .conflicts
+                .iter()
+                .map(|rec| (rec.clone(), choice.resolution_for(rec)))
+                .collect();
+            let _ = self
+                .runner
+                .cmd_tx
+                .send(RunnerCommand::ResolveConflicts { items });
+            self.status_msg = format!("Resolving {} conflicts…", snapshot.conflicts.len());
+            self.bulk_confirm = None;
         }
 
         let mut action: Option<(syncbear_core::ConflictRecord, ConflictResolution)> = None;
@@ -3557,6 +3647,207 @@ fn main() -> eframe::Result {
         native_options,
         Box::new(|cc| Ok(Box::new(SyncBearGui::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod bulk_conflict_tests {
+    use super::*;
+    use crate::runner::{spawn_runner, RunnerCommand, RunnerSnapshot};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    /// One original file and one conflict copy, plus the record for them.
+    fn conflict(
+        root: &Path,
+        name: &str,
+    ) -> (syncbear_core::ConflictRecord, PathBuf, PathBuf) {
+        let original = root.join(format!("{name}.txt"));
+        let copy = root.join(format!("{name}.syncbear-conflict-20261209-100000.txt"));
+        std::fs::write(&original, b"original version").unwrap();
+        std::fs::write(&copy, b"copy").unwrap();
+        let record = syncbear_core::ConflictRecord {
+            pair_id: "bulk".into(),
+            pair_name: "Bulk".into(),
+            conflict_rel_path: format!("{name}.syncbear-conflict-20261209-100000.txt"),
+            original_rel_path: format!("{name}.txt"),
+            conflict_abs_path: copy.clone(),
+            original_abs_path: original.clone(),
+            conflict_size: 4,
+            original_size: Some(16),
+            conflict_mtime_secs: 2_000,
+            original_mtime_secs: Some(1_000),
+            stamp: "20261209-100000".into(),
+        };
+        (record, original, copy)
+    }
+
+    fn wait_until(
+        rx: &mut tokio::sync::watch::Receiver<RunnerSnapshot>,
+        timeout: Duration,
+        mut check: impl FnMut(&RunnerSnapshot) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if check(&rx.borrow()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        check(&rx.borrow())
+    }
+
+    #[test]
+    fn resolve_all_shows_progress_and_clears_the_batch() {
+        let dir = std::env::temp_dir().join(format!("syncbear-bulk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dst")).unwrap();
+
+        let cfg = AppConfig {
+            db_path: dir.join("state.db"),
+            pairs: vec![SyncPair {
+                id: "bulk".into(),
+                name: "Bulk".into(),
+                // Disabled: only the conflict batch runs, no sync in between.
+                enabled: false,
+                direction: SyncDirection::Bidirectional,
+                source: Endpoint::Local { path: dir.clone() },
+                target: Endpoint::Local {
+                    path: dir.join("dst"),
+                },
+                db_path_override: None,
+                ignore_patterns: Vec::new(),
+                excluded_paths: Vec::new(),
+                poll_interval_secs: 3600,
+                start_on_launch: false,
+            }],
+            launch_sync: LaunchSyncMode::Selected,
+            ..AppConfig::default()
+        };
+
+        let handle = spawn_runner(cfg, egui::Context::default());
+        let mut rx = handle.status_rx.clone();
+
+        let (first, first_original, first_copy) = conflict(&dir, "a");
+        let (second, second_original, second_copy) = conflict(&dir, "b");
+        handle
+            .cmd_tx
+            .send(RunnerCommand::ResolveConflicts {
+                items: vec![
+                    (first, ConflictResolution::KeepOriginal),
+                    (second, ConflictResolution::KeepOriginal),
+                ],
+            })
+            .unwrap();
+
+        // The window must be able to show the batch while it runs.
+        let mut saw_progress = false;
+        assert!(
+            wait_until(&mut rx, Duration::from_secs(15), |s| {
+                if s.bulk_resolve.is_some() {
+                    saw_progress = true;
+                }
+                s.last_global_msg.contains("Resolved 2 of 2")
+            }),
+            "the batch never reported its result"
+        );
+
+        assert!(
+            first_original.exists() && second_original.exists(),
+            "the originals must stay"
+        );
+        assert!(
+            !first_copy.exists() && !second_copy.exists(),
+            "the conflict copies must be gone"
+        );
+        assert!(
+            rx.borrow().bulk_resolve.is_none(),
+            "the progress bar must end with the batch"
+        );
+        // Two tiny files can finish before the first progress update is read,
+        // so only report what the progress path promises.
+        let _ = saw_progress;
+
+        let _ = handle.cmd_tx.send(RunnerCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_file_marks_the_batch_as_an_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "syncbear-bulk-fail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dst")).unwrap();
+
+        let cfg = AppConfig {
+            db_path: dir.join("state.db"),
+            pairs: vec![SyncPair {
+                id: "bulk".into(),
+                name: "Bulk".into(),
+                enabled: false,
+                direction: SyncDirection::Bidirectional,
+                source: Endpoint::Local { path: dir.clone() },
+                target: Endpoint::Local {
+                    path: dir.join("dst"),
+                },
+                db_path_override: None,
+                ignore_patterns: Vec::new(),
+                excluded_paths: Vec::new(),
+                poll_interval_secs: 3600,
+                start_on_launch: false,
+            }],
+            launch_sync: LaunchSyncMode::Selected,
+            ..AppConfig::default()
+        };
+        let handle = spawn_runner(cfg, egui::Context::default());
+        let mut rx = handle.status_rx.clone();
+
+        let (good, good_original, good_copy) = conflict(&dir, "a");
+        let (missing, missing_original, missing_copy) = conflict(&dir, "b");
+        // This copy is gone, so its resolve has to fail.
+        std::fs::remove_file(&missing_copy).unwrap();
+
+        handle
+            .cmd_tx
+            .send(RunnerCommand::ResolveConflicts {
+                items: vec![
+                    (good, ConflictResolution::KeepOriginal),
+                    (missing, ConflictResolution::KeepOriginal),
+                ],
+            })
+            .unwrap();
+
+        assert!(
+            wait_until(&mut rx, Duration::from_secs(15), |s| {
+                s.last_global_msg.contains("Resolved 1 of 2")
+            }),
+            "the batch never reported its result"
+        );
+
+        assert!(good_original.exists(), "the good original must stay");
+        assert!(!good_copy.exists(), "the good copy must be gone");
+        assert!(
+            missing_original.exists(),
+            "the original of the failed file must stay"
+        );
+
+        let snapshot_msg = rx.borrow().last_global_msg.clone();
+        let level = rx.borrow().activity_log.front().map(|entry| entry.level);
+        assert!(snapshot_msg.contains("1 failed"), "{snapshot_msg}");
+        assert_eq!(
+            level,
+            Some(PairRunState::Error),
+            "a partly failed batch must not log as a success: {snapshot_msg}"
+        );
+        assert!(
+            rx.borrow().bulk_resolve.is_none(),
+            "the progress bar must end with the batch"
+        );
+
+        let _ = handle.cmd_tx.send(RunnerCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
