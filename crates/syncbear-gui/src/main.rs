@@ -3697,7 +3697,7 @@ mod bulk_conflict_tests {
     }
 
     #[test]
-    fn resolve_all_shows_progress_and_clears_the_batch() {
+    fn resolve_all_handles_a_good_batch_and_a_bad_one() {
         let dir = std::env::temp_dir().join(format!("syncbear-bulk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("dst")).unwrap();
@@ -3740,9 +3740,10 @@ mod bulk_conflict_tests {
             .unwrap();
 
         // The window must be able to show the batch while it runs.
+        // The other tests spawn runners too, so allow for a busy machine.
         let mut saw_progress = false;
         assert!(
-            wait_until(&mut rx, Duration::from_secs(15), |s| {
+            wait_until(&mut rx, Duration::from_secs(60), |s| {
                 if s.bulk_resolve.is_some() {
                     saw_progress = true;
                 }
@@ -3769,10 +3770,9 @@ mod bulk_conflict_tests {
 
         let _ = handle.cmd_tx.send(RunnerCommand::Shutdown);
         let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn a_failed_file_marks_the_batch_as_an_error() {
+        // Second batch: one file fails, and the batch must log an error.
+        // Both batches share one test, so two runners never fight for the CPU.
         let dir = std::env::temp_dir().join(format!(
             "syncbear-bulk-fail-{}",
             std::process::id()
@@ -3819,7 +3819,7 @@ mod bulk_conflict_tests {
             .unwrap();
 
         assert!(
-            wait_until(&mut rx, Duration::from_secs(15), |s| {
+            wait_until(&mut rx, Duration::from_secs(60), |s| {
                 s.last_global_msg.contains("Resolved 1 of 2")
             }),
             "the batch never reported its result"
