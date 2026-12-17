@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use syncbear_core::providers::nextcloud::login_flow_v2_interactive;
 use syncbear_core::{
-    credentials, expand_tilde, install_autostart_service, is_autostart_installed, open_state_db,
-    preview_sync_pair_with_guard, remove_autostart_service, run_sync_pair_async_with_options,
-    run_sync_pair_with_guard, start_pair_watcher, systemd_unit_path, test_endpoint_connection,
-    AppConfig, BufferPool, Endpoint, RamBudget, SyncDirection, SyncPair, SyncPlanPreview,
-    SyncReport,
+    credentials, default_ignore_patterns_for_endpoint, expand_tilde, install_autostart_service,
+    is_autostart_installed, open_state_db, preview_sync_pair_with_guard, remove_autostart_service,
+    run_sync_pair_async_with_options, run_sync_pair_with_guard, start_pair_watcher,
+    systemd_unit_path, test_endpoint_connection, AppConfig, BufferPool, Endpoint, RamBudget,
+    SyncDirection, SyncPair, SyncPlanPreview, SyncReport,
 };
 
 #[derive(Parser)]
@@ -256,6 +256,7 @@ fn run_wizard(force_advanced: bool) {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect::<String>();
 
+    let ignore_patterns = default_ignore_patterns_for_endpoint(&target);
     cfg.pairs.push(SyncPair {
         id: format!("{}-{}", slug, cfg.pairs.len() + 1),
         name: pair_name,
@@ -264,7 +265,7 @@ fn run_wizard(force_advanced: bool) {
         source: Endpoint::Local { path: local_path },
         target,
         db_path_override: None,
-        ignore_patterns: vec!["*.tmp".into(), "*.part".into(), ".DS_Store".into()],
+        ignore_patterns,
         excluded_paths: Vec::new(),
         poll_interval_secs: 60,
         start_on_launch: true,

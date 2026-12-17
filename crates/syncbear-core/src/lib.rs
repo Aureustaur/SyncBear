@@ -443,6 +443,44 @@ pub struct SyncPair {
     pub start_on_launch: bool,
 }
 
+/// Default "Do not sync" patterns for an endpoint.
+///
+/// Each service has names it rejects or never needs. These patterns are only
+/// the starting text for a new pair; the user can edit or clear the list.
+pub fn default_ignore_patterns_for_endpoint(endpoint: &Endpoint) -> Vec<String> {
+    let items: &[&str] = match endpoint {
+        // Nextcloud blocks .htaccess and the .part/.filepart extensions.
+        Endpoint::Nextcloud { .. } | Endpoint::WebDav { .. } => &[
+            ".htaccess",
+            "*.filepart",
+            "*.part",
+            "*.tmp",
+            ".DS_Store",
+        ],
+        // Dropbox refuses system files and Office temporary files.
+        Endpoint::Dropbox { .. } => &[
+            ".dropbox",
+            ".dropbox.attr",
+            ".DS_Store",
+            "Thumbs.db",
+            "desktop.ini",
+            "~$*",
+            ".~*",
+            "*.tmp",
+        ],
+        Endpoint::GoogleDrive { .. } => &[".DS_Store", "Thumbs.db", "desktop.ini", "*.tmp"],
+        Endpoint::NasSmb { .. } | Endpoint::Local { .. } => &[
+            "*.tmp",
+            "*.part",
+            ".DS_Store",
+            "Thumbs.db",
+            "desktop.ini",
+            "~$*",
+        ],
+    };
+    items.iter().map(|item| (*item).to_string()).collect()
+}
+
 impl SyncPair {
     /// Combined ignore patterns including selective-sync excluded paths (`path:<rel>`).
     pub fn effective_ignore_patterns(&self) -> Vec<String> {
@@ -1387,6 +1425,13 @@ pub fn matches_ignore(rel_path: &str, patterns: &[String]) -> bool {
             if norm_rel.ends_with(&format!(".{ext}")) {
                 return true;
             }
+        } else if let Some(prefix) = pat
+            .strip_suffix('*')
+            .filter(|prefix| !prefix.is_empty() && !prefix.contains('/'))
+        {
+            if file_name.starts_with(prefix) {
+                return true;
+            }
         } else {
             let norm_pat = normalize_rel_path(pat);
             if !norm_pat.is_empty() {
@@ -1873,6 +1918,36 @@ mod tests {
         assert!(matches_ignore("app/build/cache", &patterns));
         assert!(!matches_ignore("build/cache2/index.bin", &patterns));
         assert!(matches_ignore("notes/draft.tmp", &patterns));
+    }
+
+    #[test]
+    fn test_matches_ignore_prefix_wildcard() {
+        let patterns = vec!["~$*".to_string(), ".~*".to_string()];
+        assert!(matches_ignore("Docs/~$report.docx", &patterns));
+        assert!(matches_ignore(".~lock.file#", &patterns));
+        assert!(!matches_ignore("Docs/report.docx", &patterns));
+    }
+
+    #[test]
+    fn test_default_ignore_patterns_follow_service() {
+        let nextcloud = Endpoint::Nextcloud {
+            base_url: "https://cloud.example.com".into(),
+            remote_path: "/".into(),
+            username: "user".into(),
+        };
+        let nc = default_ignore_patterns_for_endpoint(&nextcloud);
+        assert!(nc.iter().any(|p| p == ".htaccess"));
+        assert!(nc.iter().any(|p| p == "*.filepart"));
+        assert!(nc.iter().any(|p| p == "*.part"));
+
+        let dropbox = Endpoint::Dropbox {
+            root_path: "/".into(),
+            account_label: None,
+        };
+        let dbx = default_ignore_patterns_for_endpoint(&dropbox);
+        assert!(dbx.iter().any(|p| p == "desktop.ini"));
+        assert!(dbx.iter().any(|p| p == "Thumbs.db"));
+        assert!(dbx.iter().any(|p| p == "~$*"));
     }
 
     #[test]

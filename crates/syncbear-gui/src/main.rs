@@ -29,8 +29,9 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use syncbear_core::{install_autostart_service, is_autostart_installed, remove_autostart_service};
 use syncbear_core::{
-    expand_tilde, is_path_excluded, open_state_db, update_check, AppConfig, ConflictResolution,
-    DeletePolicy, Endpoint, LaunchSyncMode, SyncDirection, SyncPair, SyncProgress, ThemeMode,
+    default_ignore_patterns_for_endpoint, expand_tilde, is_path_excluded, open_state_db,
+    update_check, AppConfig, ConflictResolution, DeletePolicy, Endpoint, LaunchSyncMode,
+    SyncDirection, SyncPair, SyncProgress, ThemeMode,
 };
 use theme::{apply_theme, probe_system_theme, AppliedTheme, SystemThemeSnapshot};
 use tray::{spawn_tray, TrayController, TrayEvent, TrayStatus};
@@ -78,6 +79,8 @@ struct SyncBearGui {
     selective_expanded: HashSet<String>,
     wizard_excluded_paths: Vec<String>,
     wizard_ignore_text: String,
+    /// Service defaults last offered for `wizard_ignore_text`.
+    wizard_ignore_defaults: String,
     wizard_poll_interval_input: String,
     pair_name: String,
     local_dir: String,
@@ -234,7 +237,8 @@ impl SyncBearGui {
             selective_excluded_draft: Vec::new(),
             selective_expanded: HashSet::new(),
             wizard_excluded_paths: Vec::new(),
-            wizard_ignore_text: "*.tmp\n*.part\n.DS_Store".into(),
+            wizard_ignore_text: String::new(),
+            wizard_ignore_defaults: String::new(),
             wizard_poll_interval_input: "60".into(),
             pair_name: "Nextcloud Docs".into(),
             local_dir: default_local,
@@ -339,6 +343,10 @@ impl SyncBearGui {
         }
     }
 
+    fn wizard_ignore_defaults(&self) -> String {
+        default_ignore_patterns_for_endpoint(&self.build_wizard_target()).join("\n")
+    }
+
     fn open_new_pair_wizard(&mut self) {
         self.editing_pair_idx = None;
         self.pair_name = "Nextcloud Docs".into();
@@ -346,7 +354,9 @@ impl SyncBearGui {
         self.direction_idx = 0;
         self.remote_or_mount = "/SyncBear".into();
         self.wizard_excluded_paths.clear();
-        self.wizard_ignore_text = "*.tmp\n*.part\n.DS_Store".into();
+        let ignore_defaults = self.wizard_ignore_defaults();
+        self.wizard_ignore_text = ignore_defaults.clone();
+        self.wizard_ignore_defaults = ignore_defaults;
         self.wizard_poll_interval_input = "60".into();
         self.nc_password.clear();
         self.webdav_password.clear();
@@ -415,6 +425,7 @@ impl SyncBearGui {
                 self.remote_or_mount = remote_path;
             }
         }
+        self.wizard_ignore_defaults = self.wizard_ignore_defaults();
         self.nc_password.clear();
         self.webdav_password.clear();
         self.dropbox_token.clear();
@@ -2092,6 +2103,7 @@ impl SyncBearGui {
                         ui.end_row();
 
                         ui.label("Target provider:");
+                        let prev_kind = self.target_kind;
                         egui::ComboBox::from_id_salt("wizard_ep")
                             .selected_text(match self.target_kind {
                                 1 => "Dropbox",
@@ -2109,6 +2121,15 @@ impl SyncBearGui {
                                 ui.selectable_value(&mut self.target_kind, 3, "NAS / SMB");
                                 ui.selectable_value(&mut self.target_kind, 4, "Local");
                             });
+                        if self.target_kind != prev_kind {
+                            let new_defaults = self.wizard_ignore_defaults();
+                            if parse_ignore_text(&self.wizard_ignore_text)
+                                == parse_ignore_text(&self.wizard_ignore_defaults)
+                            {
+                                self.wizard_ignore_text = new_defaults.clone();
+                            }
+                            self.wizard_ignore_defaults = new_defaults;
+                        }
                         ui.end_row();
 
                         if self.target_kind == 0 {
@@ -2287,7 +2308,9 @@ impl SyncBearGui {
                         );
                         ui.end_row();
 
-                        ui.label("Ignore patterns:");
+                        ui.label("Do not sync (ignore patterns):")
+                            .on_hover_text("One name, path, or *.ext pattern per line.");
+                        let service_defaults = self.wizard_ignore_defaults();
                         ui.vertical(|ui| {
                             ui.add(
                                 egui::TextEdit::multiline(&mut self.wizard_ignore_text)
@@ -2295,6 +2318,10 @@ impl SyncBearGui {
                                     .desired_width(300.0),
                             );
                             ui.horizontal_wrapped(|ui| {
+                                if ui.small_button("Service defaults").clicked() {
+                                    self.wizard_ignore_text = service_defaults.clone();
+                                    self.wizard_ignore_defaults = service_defaults.clone();
+                                }
                                 if ui.small_button("+ Rust/JS").clicked() {
                                     append_ignore_preset(
                                         &mut self.wizard_ignore_text,
@@ -2833,59 +2860,13 @@ fn render_selective_tree_level(
 }
 
 impl eframe::App for SyncBearGui {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let snapshot = self.runner.status_rx.borrow().clone();
-
-        if self.cfg.theme_mode != self.last_theme_mode {
-            self.applied_theme = apply_theme(&ctx, self.cfg.theme_mode, &self.sys_theme);
-            self.last_theme_mode = self.cfg.theme_mode;
-        }
-
-        if snapshot.auth_seq != self.last_auth_seq {
-            self.last_auth_seq = snapshot.auth_seq;
-            // A finished sign-in may have written a new secret for an account.
-            self.reload_accounts();
-            if let Some((server, user)) = &snapshot.nc_login_info {
-                self.nc_url = server.clone();
-                self.nc_user = user.clone();
-                self.nc_password.clear();
-            }
-        }
-
-        while let Ok(res) = self.dialog_rx.try_recv() {
-            match res.target {
-                DialogTarget::WizardLocalDir => {
-                    self.local_dir = res.path.to_string_lossy().to_string();
-                }
-                DialogTarget::WizardRemoteOrMountDir => {
-                    self.remote_or_mount = res.path.to_string_lossy().to_string();
-                }
-                DialogTarget::SettingsDbPath => {
-                    self.db_input = res.path.to_string_lossy().to_string();
-                }
-            }
-        }
-
-        if let Some(rx) = self.update_rx.take() {
-            match rx.try_recv() {
-                Ok(result) => {
-                    self.update_state = match result {
-                        Ok(info) => UpdateState::Done(info),
-                        Err(err) => UpdateState::Failed(err),
-                    };
-                }
-                Err(mpsc::TryRecvError::Empty) => self.update_rx = Some(rx),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.update_state = UpdateState::Failed("the check stopped".into())
-                }
-            }
-        }
 
         while let Ok(ev) = self.tray_rx.try_recv() {
             match ev {
                 TrayEvent::Show => {
-                    self.show_window(&ctx);
+                    self.show_window(ctx);
                 }
                 TrayEvent::SyncAll => {
                     let _ = self.runner.cmd_tx.send(RunnerCommand::SyncAll);
@@ -2942,8 +2923,58 @@ impl eframe::App for SyncBearGui {
             }
         }
         if instance_show {
-            self.show_window(&ctx);
+            self.show_window(ctx);
             self.status_msg = "Brought to front by another launch".into();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let snapshot = self.runner.status_rx.borrow().clone();
+
+        if self.cfg.theme_mode != self.last_theme_mode {
+            self.applied_theme = apply_theme(&ctx, self.cfg.theme_mode, &self.sys_theme);
+            self.last_theme_mode = self.cfg.theme_mode;
+        }
+
+        if snapshot.auth_seq != self.last_auth_seq {
+            self.last_auth_seq = snapshot.auth_seq;
+            // A finished sign-in may have written a new secret for an account.
+            self.reload_accounts();
+            if let Some((server, user)) = &snapshot.nc_login_info {
+                self.nc_url = server.clone();
+                self.nc_user = user.clone();
+                self.nc_password.clear();
+            }
+        }
+
+        while let Ok(res) = self.dialog_rx.try_recv() {
+            match res.target {
+                DialogTarget::WizardLocalDir => {
+                    self.local_dir = res.path.to_string_lossy().to_string();
+                }
+                DialogTarget::WizardRemoteOrMountDir => {
+                    self.remote_or_mount = res.path.to_string_lossy().to_string();
+                }
+                DialogTarget::SettingsDbPath => {
+                    self.db_input = res.path.to_string_lossy().to_string();
+                }
+            }
+        }
+
+        if let Some(rx) = self.update_rx.take() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.update_state = match result {
+                        Ok(info) => UpdateState::Done(info),
+                        Err(err) => UpdateState::Failed(err),
+                    };
+                }
+                Err(mpsc::TryRecvError::Empty) => self.update_rx = Some(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_state = UpdateState::Failed("the check stopped".into())
+                }
+            }
         }
 
         egui::Panel::top("syncbear_header")

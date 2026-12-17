@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.3] - 2026-12-16
+
+### Added
+
+- **Service-specific "Do not sync" defaults:** the pair wizard now prefills the ignore list for the selected service. Nextcloud and WebDAV start with rejected names (`.htaccess`, `*.filepart`, `*.part`) plus system and temp files. Dropbox starts with its rejected system and Office temp files. The list stays editable, changes with the provider while it is still untouched, and has a **Service defaults** button. `matches_ignore` now supports filename prefix patterns such as `~$*` and `.~*`.
+
+### Fixed
+
+- **Tray Quit while hidden:** tray, single-instance and close handling moved from `App::ui` to `App::logic`, because eframe 0.38 calls only `logic` while the window is hidden. **Quit** now exits while hidden in the tray, and close-to-tray and show-from-second-launch work while hidden.
+
 ## [1.2.2] - 2026-12-13
 
 ### Fixed
