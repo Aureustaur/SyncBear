@@ -359,6 +359,8 @@ pub async fn preview_sync_pair_async_with_guard(
         pair_id: pair.id.clone(),
         pair_name: pair.name.clone(),
         paused_reason: report.paused_reason.take(),
+        delete_local: std::mem::take(&mut report.planned_delete_local),
+        delete_remote: std::mem::take(&mut report.planned_delete_remote),
         skipped: report.skipped,
         warnings: report.warnings,
         ..Default::default()
@@ -1090,6 +1092,20 @@ async fn plan_pair_ops(
     })
 }
 
+fn record_planned_deletions(report: &mut SyncReport, ops: &[EngineOp]) {
+    for op in ops {
+        match op {
+            EngineOp::DeleteLocal { rel_path, .. } => {
+                report.planned_delete_local.push(rel_path.clone())
+            }
+            EngineOp::DeleteRemote { rel_path, .. } => {
+                report.planned_delete_remote.push(rel_path.clone())
+            }
+            _ => {}
+        }
+    }
+}
+
 fn apply_delete_guard(
     ops: Vec<EngineOp>,
     mut report: SyncReport,
@@ -1104,6 +1120,7 @@ fn apply_delete_guard(
     }
 
     if guard.policy == DeletePolicy::ProtectNoDelete {
+        record_planned_deletions(&mut report, &ops);
         let mut kept = Vec::with_capacity(ops.len());
         let mut blocked = 0usize;
         for op in ops {
@@ -1127,6 +1144,7 @@ fn apply_delete_guard(
 
     let limit = guard.max_deletions_per_run.max(1);
     if guard.bulk_guard_enabled && delete_count > limit {
+        record_planned_deletions(&mut report, &ops);
         let msg = format!(
             "Delete Guard triggered for [{}]: {} planned deletions exceed threshold of {} (no files deleted)",
             report.pair_name, delete_count, limit
@@ -2026,6 +2044,9 @@ mod tests {
         assert!(src.join("f2.txt").exists());
         assert!(src.join("f3.txt").exists());
         assert!(!r_blocked.warnings.is_empty());
+        assert_eq!(r_blocked.planned_delete_local.len(), 3);
+        assert!(r_blocked.planned_delete_local.contains(&"f1.txt".into()));
+        assert!(r_blocked.planned_delete_remote.is_empty());
 
         // Bulk threshold = 2: 3 planned deletions pause safely without deleting.
         let bulk_guard = DeleteGuardConfig {
@@ -2038,6 +2059,15 @@ mod tests {
         assert!(r_bulk.paused_reason.is_some());
         assert_eq!(r_bulk.deleted_local, 0);
         assert!(src.join("f1.txt").exists());
+        assert_eq!(r_bulk.planned_delete_local.len(), 3);
+        assert!(r_bulk.planned_delete_local.contains(&"f2.txt".into()));
+        assert!(r_bulk.planned_delete_remote.is_empty());
+
+        let p_bulk =
+            preview_sync_pair_with_guard(&db, &pair, &RamBudget::default(), &bulk_guard).unwrap();
+        assert!(p_bulk.paused_reason.is_some());
+        assert_eq!(p_bulk.delete_local.len(), 3);
+        assert!(p_bulk.delete_remote.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.4] - 2026-12-18
+
+### Added
+
+- **Planned deletions tab:** when Delete Guard pauses a run at the mass-deletion limit or blocks deletions, the sync report now keeps the blocked paths. A new **Deletions** tab lists each pair, the warning, and every path under **Delete from source** or **Delete from target**, with the endpoint shown for each side. The tab label shows the blocked count, and the dry-run preview also lists blocked deletion paths when it pauses.
+
 ## [1.2.3] - 2026-12-16
 
 ### Added

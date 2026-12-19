@@ -48,6 +48,7 @@ enum UpdateState {
 enum ActiveTab {
     Pairs,
     Conflicts,
+    Deletions,
     Settings,
     Activity,
 }
@@ -756,9 +757,21 @@ impl SyncBearGui {
             } else {
                 format!("Conflicts ({})", snapshot.conflicts.len())
             };
+            let deletions_count: usize = snapshot
+                .pair_statuses
+                .values()
+                .filter_map(|s| s.blocked_deletions.as_ref())
+                .map(|b| b.local_paths.len() + b.remote_paths.len())
+                .sum();
+            let deletions_label = if deletions_count == 0 {
+                "Deletions".to_string()
+            } else {
+                format!("Deletions ({deletions_count})")
+            };
             for (tab, label) in [
                 (ActiveTab::Pairs, "Pairs"),
                 (ActiveTab::Conflicts, conflicts_label.as_str()),
+                (ActiveTab::Deletions, deletions_label.as_str()),
                 (ActiveTab::Settings, "Settings"),
                 (ActiveTab::Activity, "Activity"),
             ] {
@@ -1848,6 +1861,102 @@ impl SyncBearGui {
                 }
             });
         });
+    }
+
+    fn draw_deletions_tab(&mut self, ui: &mut egui::Ui, snapshot: &RunnerSnapshot) {
+        ui.heading("Planned Deletions");
+        ui.label(
+            egui::RichText::new(
+                "Files that Delete Guard blocked from being deleted. The list shows which side each deletion would come from.",
+            )
+            .small()
+            .color(self.applied_theme.muted_text),
+        );
+        ui.add_space(6.0);
+
+        let entries: Vec<_> = self
+            .cfg
+            .pairs
+            .iter()
+            .filter_map(|pair| {
+                let blocked = snapshot
+                    .pair_statuses
+                    .get(&pair.id)?
+                    .blocked_deletions
+                    .as_ref()?;
+                Some((pair, blocked))
+            })
+            .collect();
+
+        if entries.is_empty() {
+            let card = egui::Frame::new()
+                .fill(self.applied_theme.card_bg)
+                .stroke(self.applied_theme.card_stroke)
+                .corner_radius(8)
+                .inner_margin(egui::Margin::same(18));
+            card.show(ui, |ui| {
+                ui.strong("No blocked deletions");
+                ui.label(
+                    egui::RichText::new(
+                        "When a sync pauses at the mass-deletion limit, this tab lists every file it would delete and the side it would delete from.",
+                    )
+                    .color(self.applied_theme.muted_text),
+                );
+            });
+            return;
+        }
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (pair, blocked) in entries {
+                    let total = blocked.local_paths.len() + blocked.remote_paths.len();
+                    let card = egui::Frame::new()
+                        .fill(self.applied_theme.card_bg)
+                        .stroke(self.applied_theme.card_stroke)
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::same(12));
+                    card.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(&pair.name);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} planned deletion{}",
+                                    total,
+                                    if total == 1 { "" } else { "s" }
+                                ))
+                                .color(self.applied_theme.warning),
+                            );
+                        });
+                        ui.colored_label(self.applied_theme.warning, &blocked.reason);
+                        ui.add_space(4.0);
+                        if !blocked.local_paths.is_empty() {
+                            ui.strong(format!(
+                                "Delete from source: {}",
+                                endpoint_label(&pair.source)
+                            ));
+                            for path in &blocked.local_paths {
+                                ui.label(
+                                    egui::RichText::new(format!("  - {path}")).monospace(),
+                                );
+                            }
+                        }
+                        if !blocked.remote_paths.is_empty() {
+                            ui.add_space(4.0);
+                            ui.strong(format!(
+                                "Delete from target: {}",
+                                endpoint_label(&pair.target)
+                            ));
+                            for path in &blocked.remote_paths {
+                                ui.label(
+                                    egui::RichText::new(format!("  - {path}")).monospace(),
+                                );
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+            });
     }
 
     fn draw_conflicts_tab(&mut self, ui: &mut egui::Ui, snapshot: &RunnerSnapshot) {
@@ -3030,6 +3139,7 @@ impl eframe::App for SyncBearGui {
             .show(ui, |ui| match self.active_tab {
                 ActiveTab::Pairs => self.draw_pairs_tab(ui, &snapshot),
                 ActiveTab::Conflicts => self.draw_conflicts_tab(ui, &snapshot),
+                ActiveTab::Deletions => self.draw_deletions_tab(ui, &snapshot),
                 ActiveTab::Settings => self.draw_settings_tab(ui, &ctx, &snapshot),
                 ActiveTab::Activity => self.draw_activity_tab(ui, &snapshot),
             });

@@ -769,6 +769,11 @@ pub struct SyncReport {
     pub bytes_transferred: u64,
     pub paused_reason: Option<String>,
     pub warnings: Vec<String>,
+    /// Deletions blocked by Delete Guard in this run.
+    #[serde(default)]
+    pub planned_delete_local: Vec<String>,
+    #[serde(default)]
+    pub planned_delete_remote: Vec<String>,
 }
 
 impl SyncReport {

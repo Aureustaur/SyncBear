@@ -44,6 +44,13 @@ pub struct LastRun {
     pub bytes: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct BlockedDeletions {
+    pub reason: String,
+    pub local_paths: Vec<String>,
+    pub remote_paths: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PairRuntimeStatus {
     pub state: PairRunState,
@@ -54,6 +61,8 @@ pub struct PairRuntimeStatus {
     /// Files and bytes the scan has looked at so far in this run.
     pub scan_files: u64,
     pub scan_bytes: u64,
+    /// Planned deletions that Delete Guard stopped on the last run.
+    pub blocked_deletions: Option<BlockedDeletions>,
 }
 
 impl Default for PairRuntimeStatus {
@@ -65,6 +74,7 @@ impl Default for PairRuntimeStatus {
             started: None,
             scan_files: 0,
             scan_bytes: 0,
+            blocked_deletions: None,
         }
     }
 }
@@ -1700,10 +1710,27 @@ fn human_stamp(compact: &str) -> String {
 }
 
 fn status_from_report(r: &SyncReport) -> PairRuntimeStatus {
+    let blocked_deletions = if r.planned_delete_local.is_empty()
+        && r.planned_delete_remote.is_empty()
+    {
+        None
+    } else {
+        Some(BlockedDeletions {
+            reason: r.paused_reason.clone().unwrap_or_else(|| {
+                format!(
+                    "Delete Guard blocked {} planned deletion(s)",
+                    r.planned_delete_local.len() + r.planned_delete_remote.len()
+                )
+            }),
+            local_paths: r.planned_delete_local.clone(),
+            remote_paths: r.planned_delete_remote.clone(),
+        })
+    };
     if let Some(reason) = &r.paused_reason {
         return PairRuntimeStatus {
             state: PairRunState::Paused,
             last_message: reason.clone(),
+            blocked_deletions,
             ..Default::default()
         };
     }
@@ -1724,6 +1751,7 @@ fn status_from_report(r: &SyncReport) -> PairRuntimeStatus {
             r.bytes_transferred
         ),
         started: None,
+        blocked_deletions,
         ..Default::default()
     }
 }
