@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.9] - 2026-12-19
+
+### Fixed
+
+- **Header overlap:** split the header into two rows. The logo and status badge sit on the first row with **Sync All**, **Pause**, and **Quit** on the right. The tabs sit on the second row and wrap on narrow windows, so long labels such as **Deletions (5383)** no longer overlap the action buttons.
+
 ## [1.2.8] - 2026-12-19
 
 ### Fixed

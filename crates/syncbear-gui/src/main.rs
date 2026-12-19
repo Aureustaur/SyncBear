@@ -762,7 +762,7 @@ impl SyncBearGui {
     }
 
     fn draw_header(&mut self, ui: &mut egui::Ui, snapshot: &RunnerSnapshot, ctx: &egui::Context) {
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             if let Some(tex) = &self.logo_texture {
                 let mut size = tex.resolution_vec2();
                 let max_h = 34.0;
@@ -792,8 +792,39 @@ impl SyncBearGui {
                     .on_hover_text(tip);
             }
 
-            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Quit").clicked() {
+                    self.quit_requested = true;
+                    let _ = self.runner.cmd_tx.send(RunnerCommand::Shutdown);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
 
+                let pause_lbl = if snapshot.global_paused {
+                    "Resume"
+                } else {
+                    "Pause"
+                };
+                if ui.button(pause_lbl).clicked() {
+                    let _ = self
+                        .runner
+                        .cmd_tx
+                        .send(RunnerCommand::SetPaused(!snapshot.global_paused));
+                }
+
+                let sync_btn = egui::Button::new(if snapshot.syncing_all {
+                    "Syncing..."
+                } else {
+                    "Sync All"
+                })
+                .fill(self.applied_theme.accent);
+                if ui.add_enabled(!snapshot.syncing_all, sync_btn).clicked() {
+                    let _ = self.runner.cmd_tx.send(RunnerCommand::SyncAll);
+                }
+            });
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
             let conflicts_label = if snapshot.conflicts.is_empty() {
                 "Conflicts".to_string()
             } else {
@@ -827,36 +858,6 @@ impl SyncBearGui {
                     }
                 }
             }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Quit").clicked() {
-                    self.quit_requested = true;
-                    let _ = self.runner.cmd_tx.send(RunnerCommand::Shutdown);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-
-                let pause_lbl = if snapshot.global_paused {
-                    "Resume"
-                } else {
-                    "Pause"
-                };
-                if ui.button(pause_lbl).clicked() {
-                    let _ = self
-                        .runner
-                        .cmd_tx
-                        .send(RunnerCommand::SetPaused(!snapshot.global_paused));
-                }
-
-                let sync_btn = egui::Button::new(if snapshot.syncing_all {
-                    "Syncing..."
-                } else {
-                    "Sync All"
-                })
-                .fill(self.applied_theme.accent);
-                if ui.add_enabled(!snapshot.syncing_all, sync_btn).clicked() {
-                    let _ = self.runner.cmd_tx.send(RunnerCommand::SyncAll);
-                }
-            });
         });
     }
 
