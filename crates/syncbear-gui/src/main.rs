@@ -2036,17 +2036,106 @@ impl SyncBearGui {
 
         let cmd_tx = self.runner.cmd_tx.clone();
         let selection_map = &mut self.deletion_selection;
+        for entry in &entries {
+            let selection = selection_map.entry(entry.pair_id.clone()).or_default();
+            selection
+                .local
+                .retain(|path| entry.blocked.local_paths.contains(path));
+            selection
+                .remote
+                .retain(|path| entry.blocked.remote_paths.contains(path));
+        }
+
+        // Keep the action bar out of the scroll area so it stays visible with
+        // thousands of blocked paths.
+        let action_card = egui::Frame::new()
+            .fill(theme.card_bg)
+            .stroke(theme.card_stroke)
+            .corner_radius(8)
+            .inner_margin(egui::Margin::same(12));
+        action_card.show(ui, |ui| {
+            for entry in &entries {
+                let selection = selection_map.entry(entry.pair_id.clone()).or_default();
+                let local_selected = selected_deletion_paths(
+                    &entry.blocked.local_paths,
+                    &selection.local,
+                );
+                let remote_selected = selected_deletion_paths(
+                    &entry.blocked.remote_paths,
+                    &selection.remote,
+                );
+                let selected_count = local_selected.len() + remote_selected.len();
+                let total = entry.blocked.local_paths.len() + entry.blocked.remote_paths.len();
+                ui.push_id(("deletion-actions", &entry.pair_id), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(&entry.pair_name);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{selected_count} of {total} selected"
+                            ))
+                            .small()
+                            .color(theme.muted_text),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let approve = ui.add_enabled(
+                                    !entry.running && selected_count > 0,
+                                    egui::Button::new(format!(
+                                        "Approve and delete ({selected_count})"
+                                    ))
+                                    .fill(theme.accent),
+                                );
+                                if approve.clicked() {
+                                    let _ = cmd_tx.send(RunnerCommand::ApproveDeletions {
+                                        pair_id: entry.pair_id.clone(),
+                                        local_paths: local_selected,
+                                        remote_paths: remote_selected,
+                                    });
+                                    selection.local.clear();
+                                    selection.remote.clear();
+                                }
+                                let mut select_all = total > 0 && selected_count == total;
+                                if ui.checkbox(&mut select_all, "Select all").changed() {
+                                    if select_all {
+                                        selection.local.extend(
+                                            entry.blocked.local_paths.iter().cloned(),
+                                        );
+                                        selection.remote.extend(
+                                            entry.blocked.remote_paths.iter().cloned(),
+                                        );
+                                    } else {
+                                        selection.local.clear();
+                                        selection.remote.clear();
+                                    }
+                                }
+                                if entry.running {
+                                    ui.label(
+                                        egui::RichText::new("Syncing...")
+                                            .small()
+                                            .color(theme.warning),
+                                    );
+                                }
+                            },
+                        );
+                    });
+                });
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Approved paths run on the next sync. Unselected paths stay blocked. Deletions go to Trash unless PermanentDelete is selected.",
+                )
+                .small()
+                .color(theme.muted_text),
+            );
+        });
+        ui.add_space(8.0);
+
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for entry in entries {
                     let selection = selection_map.entry(entry.pair_id.clone()).or_default();
-                    selection
-                        .local
-                        .retain(|path| entry.blocked.local_paths.contains(path));
-                    selection
-                        .remote
-                        .retain(|path| entry.blocked.remote_paths.contains(path));
                     let total = entry.blocked.local_paths.len() + entry.blocked.remote_paths.len();
                     let selected_before = entry
                         .blocked
@@ -2138,65 +2227,6 @@ impl SyncBearGui {
                                     &mut selection.remote,
                                 );
                             }
-                            ui.add_space(6.0);
-                            let local_selected: Vec<String> = entry
-                                .blocked
-                                .local_paths
-                                .iter()
-                                .filter(|path| selection.local.contains(*path))
-                                .cloned()
-                                .collect();
-                            let remote_selected: Vec<String> = entry
-                                .blocked
-                                .remote_paths
-                                .iter()
-                                .filter(|path| selection.remote.contains(*path))
-                                .cloned()
-                                .collect();
-                            let selected_count =
-                                local_selected.len() + remote_selected.len();
-                            ui.horizontal(|ui| {
-                                let approve = ui.add_enabled(
-                                    !entry.running && selected_count > 0,
-                                    egui::Button::new(format!(
-                                        "Approve selected ({selected_count})"
-                                    )),
-                                );
-                                if approve.clicked() {
-                                    let _ = cmd_tx.send(RunnerCommand::ApproveDeletions {
-                                        pair_id: entry.pair_id.clone(),
-                                        local_paths: local_selected,
-                                        remote_paths: remote_selected,
-                                    });
-                                    selection.local.clear();
-                                    selection.remote.clear();
-                                }
-                                if entry.running {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "This pair is syncing. Approve deletions after it finishes.",
-                                        )
-                                        .small()
-                                        .color(theme.muted_text),
-                                    );
-                                } else if selected_count == 0 {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Tick one or more files or folders to approve.",
-                                        )
-                                        .small()
-                                        .color(theme.muted_text),
-                                    );
-                                } else {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Selected paths run on the next sync. Unselected paths stay blocked.",
-                                        )
-                                        .small()
-                                        .color(theme.muted_text),
-                                    );
-                                }
-                            });
                         });
                     });
                     ui.add_space(8.0);
@@ -3595,6 +3625,14 @@ fn collect_deletion_paths<'a>(node: &'a DeletionFolderNode<'a>, out: &mut Vec<&'
     for child in node.folders.values() {
         collect_deletion_paths(child, out);
     }
+}
+
+fn selected_deletion_paths(paths: &[String], selected: &HashSet<String>) -> Vec<String> {
+    paths
+        .iter()
+        .filter(|path| selected.contains(*path))
+        .cloned()
+        .collect()
 }
 
 fn render_deletion_side(

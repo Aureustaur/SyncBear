@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.8] - 2026-12-19
+
+### Fixed
+
+- **Deletion approval action:** moved the approval controls to a fixed bar above the Deletions list, so the selected count, **Select all**, and **Approve and delete** button stay visible with thousands of blocked paths. The button is now labeled **Approve and delete** to make the action clear.
+
 ## [1.2.7] - 2026-12-19
 
 ### Added
