@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.5] - 2026-12-18
+
+### Added
+
+- **Automatic update option:** **Settings → Updates** has a new **Automatic updates (download and install when I ask)** checkbox, off by default. When it is on and a newer release is found, a **Download & Install Update** button downloads the matching release archive, checks its SHA-256 checksum, and installs both `syncbear` and `syncbear-gui` beside the current copy. Restart SyncBear to use the new version. This works on Linux x86_64, macOS Intel and ARM, and Windows x86_64. A package-managed folder shows a clear error instead of changing files without permission.
+- **Saved blocked deletions:** the **Deletions** tab now keeps its blocked deletion lists in the state database across app restarts. Saved pairs return as paused with their warning until a later completed sync clears the list or replaces it with a new one. The list also stays while a sync runs, and if that sync fails or is stopped.
+
 ## [1.2.4] - 2026-12-18
 
 ### Added

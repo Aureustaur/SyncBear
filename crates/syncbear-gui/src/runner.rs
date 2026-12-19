@@ -11,11 +11,12 @@ use syncbear_core::providers::nextcloud::{login_flow_v2_interactive, NextcloudCl
 use syncbear_core::providers::StorageDriver;
 use syncbear_core::timeparse::format_utc_compact;
 use syncbear_core::{
-    build_driver, cleanup_deselected_local_only, credentials, preview_sync_pair_async_with_guard,
-    resolve_conflict,     run_sync_pair_async_with_scan, scan_pair_conflicts, start_pair_watcher,
-    AppConfig, BufferPool, ConflictRecord, ConflictResolution, DeletePolicy, DirChild, Endpoint,
-    LaunchSyncMode, PairWatcherHandle, ScanCounter, SyncPair, SyncPlanPreview, SyncProgress,
-    SyncReport,
+    build_driver, clear_blocked_deletions, cleanup_deselected_local_only, credentials,
+    load_blocked_deletions, preview_sync_pair_async_with_guard, resolve_conflict,
+    run_sync_pair_async_with_scan, save_blocked_deletions, scan_pair_conflicts,
+    start_pair_watcher, AppConfig, BlockedDeletionsRecord, BufferPool, ConflictRecord,
+    ConflictResolution, DeletePolicy, DirChild, Endpoint, LaunchSyncMode, PairWatcherHandle,
+    ScanCounter, SyncPair, SyncPlanPreview, SyncProgress, SyncReport,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -346,27 +347,15 @@ pub struct RunnerHandle {
 pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle {
     let shared_cfg = Arc::new(RwLock::new(initial_cfg.clone()));
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<RunnerCommand>();
-    // Pairs picked for launch say so during the short startup pause, so the
-    // window does not look idle while it waits.
-    let starting: HashMap<String, PairRuntimeStatus> = launch_pair_ids(&initial_cfg)
-        .into_iter()
-        .map(|id| {
-            let status = PairRuntimeStatus {
-                state: PairRunState::Starting,
-                last_message: "Starting…".into(),
-                ..Default::default()
-            };
-            (id, status)
-        })
-        .collect();
-    let initial_msg = if starting.is_empty() {
+    let starting_count = launch_pair_ids(&initial_cfg).len();
+    let initial_msg = if starting_count == 0 {
         "Background runner ready".to_string()
     } else {
-        format!("Starting {} pair(s)…", starting.len())
+        format!("Starting {starting_count} pair(s)…")
     };
     let initial_snapshot = RunnerSnapshot {
         last_global_msg: initial_msg,
-        pair_statuses: starting,
+        pair_statuses: initial_pair_statuses(&initial_cfg),
         ..Default::default()
     };
     let (status_tx, status_rx) = watch::channel(initial_snapshot);
@@ -606,11 +595,16 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                             message.into(),
                                         );
                                         if was_running {
+                                            let blocked_deletions = s
+                                                .pair_statuses
+                                                .get(&pair_id)
+                                                .and_then(|status| status.blocked_deletions.clone());
                                             s.pair_statuses.insert(
                                                 pair_id,
                                                 PairRuntimeStatus {
                                                     state: PairRunState::Cancelled,
                                                     last_message: message.into(),
+                                                    blocked_deletions,
                                                     ..Default::default()
                                                 },
                                             );
@@ -1385,6 +1379,48 @@ fn start_launch_pairs(
     }
 }
 
+/// Pairs picked for launch say so during the short startup pause, so the
+/// window does not look idle while it waits. Pairs with saved blocked
+/// deletions keep them visible until a later sync clears them.
+fn initial_pair_statuses(cfg: &AppConfig) -> HashMap<String, PairRuntimeStatus> {
+    let mut statuses: HashMap<String, PairRuntimeStatus> = launch_pair_ids(cfg)
+        .into_iter()
+        .map(|id| {
+            let status = PairRuntimeStatus {
+                state: PairRunState::Starting,
+                last_message: "Starting…".into(),
+                ..Default::default()
+            };
+            (id, status)
+        })
+        .collect();
+    for pair in &cfg.pairs {
+        let db_path = pair.db_path_override.as_deref().unwrap_or(&cfg.db_path);
+        let Ok(Some(record)) = load_blocked_deletions(db_path, &pair.id) else {
+            continue;
+        };
+        let blocked = BlockedDeletions {
+            reason: record.reason,
+            local_paths: record.local_paths,
+            remote_paths: record.remote_paths,
+        };
+        if let Some(status) = statuses.get_mut(&pair.id) {
+            status.blocked_deletions = Some(blocked);
+        } else {
+            statuses.insert(
+                pair.id.clone(),
+                PairRuntimeStatus {
+                    state: PairRunState::Paused,
+                    last_message: blocked.reason.clone(),
+                    blocked_deletions: Some(blocked),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    statuses
+}
+
 fn launch_pair_ids(cfg: &AppConfig) -> Vec<String> {
     cfg.pairs
         .iter()
@@ -1453,6 +1489,13 @@ async fn execute_pair_with_status(
     status_tx: &watch::Sender<RunnerSnapshot>,
     ctx: &egui::Context,
 ) {
+    // Keep the blocked list in view while this run works. A finished run
+    // replaces it, or clears it when nothing is blocked any more.
+    let previous_blocked = status_tx
+        .borrow()
+        .pair_statuses
+        .get(&pair.id)
+        .and_then(|status| status.blocked_deletions.clone());
     status_tx.send_modify(|s| {
         s.pair_statuses.insert(
             pair.id.clone(),
@@ -1460,6 +1503,7 @@ async fn execute_pair_with_status(
                 state: PairRunState::Syncing,
                 last_message: "Syncing...".into(),
                 started: Some(Instant::now()),
+                blocked_deletions: previous_blocked.clone(),
                 ..Default::default()
             },
         );
@@ -1475,6 +1519,7 @@ async fn execute_pair_with_status(
                     PairRuntimeStatus {
                         state: PairRunState::Error,
                         last_message: format!("Invalid RAM budget: {err}"),
+                        blocked_deletions: previous_blocked.clone(),
                         ..Default::default()
                     },
                 );
@@ -1578,17 +1623,37 @@ async fn execute_pair_with_status(
         }
     }
 
+    let runtime = match outcome {
+        Ok(report) => {
+            let runtime = status_from_report(&report);
+            let db_path = pair.db_path_override.as_deref().unwrap_or(&cfg.db_path);
+            let result = match &runtime.blocked_deletions {
+                Some(blocked) => save_blocked_deletions(
+                    db_path,
+                    &BlockedDeletionsRecord {
+                        pair_id: pair.id.clone(),
+                        reason: blocked.reason.clone(),
+                        local_paths: blocked.local_paths.clone(),
+                        remote_paths: blocked.remote_paths.clone(),
+                    },
+                ),
+                None => clear_blocked_deletions(db_path, &pair.id),
+            };
+            if let Err(err) = result {
+                eprintln!("syncbear: could not save blocked deletions: {err}");
+            }
+            runtime
+        }
+        Err(err) => PairRuntimeStatus {
+            state: PairRunState::Error,
+            last_message: err,
+            blocked_deletions: previous_blocked.clone(),
+            ..Default::default()
+        },
+    };
     status_tx.send_modify(|s| {
         s.active_progress.remove(&pair.id);
         s.pair_rates.remove(&pair.id);
-        let runtime = match outcome {
-            Ok(report) => status_from_report(&report),
-            Err(err) => PairRuntimeStatus {
-                state: PairRunState::Error,
-                last_message: err,
-                ..Default::default()
-            },
-        };
         push_activity(
             &mut s.activity_log,
             &pair.name,
@@ -1864,6 +1929,73 @@ mod launch_tests {
         };
         // Only the picked pair starts: "b" is not picked, "off" is disabled.
         assert_eq!(launch_pair_ids(&cfg), vec!["a".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod blocked_persistence_tests {
+    use super::{
+        initial_pair_statuses, AppConfig, Endpoint, LaunchSyncMode, PairRunState, SyncPair,
+    };
+    use std::path::PathBuf;
+    use syncbear_core::{
+        clear_blocked_deletions, save_blocked_deletions, BlockedDeletionsRecord, SyncDirection,
+    };
+
+    #[test]
+    fn saved_blocked_deletions_come_back_at_startup_until_cleared() {
+        let root = std::env::temp_dir().join(format!(
+            "syncbear-gui-blocked-persist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("state.db");
+        let pair = SyncPair {
+            id: "p1".into(),
+            name: "P1".into(),
+            enabled: true,
+            direction: SyncDirection::Bidirectional,
+            source: Endpoint::Local {
+                path: PathBuf::from("/tmp/src"),
+            },
+            target: Endpoint::Local {
+                path: PathBuf::from("/tmp/dst"),
+            },
+            db_path_override: None,
+            ignore_patterns: Vec::new(),
+            excluded_paths: Vec::new(),
+            poll_interval_secs: 60,
+            start_on_launch: false,
+        };
+        let cfg = AppConfig {
+            db_path: db.clone(),
+            pairs: vec![pair],
+            launch_sync: LaunchSyncMode::Selected,
+            ..AppConfig::default()
+        };
+        save_blocked_deletions(
+            &db,
+            &BlockedDeletionsRecord {
+                pair_id: "p1".into(),
+                reason: "Delete Guard triggered".into(),
+                local_paths: vec!["Docs/a.txt".into()],
+                remote_paths: vec!["Docs/b.txt".into()],
+            },
+        )
+        .unwrap();
+
+        let statuses = initial_pair_statuses(&cfg);
+        let status = statuses.get("p1").expect("blocked deletions should load");
+        assert_eq!(status.state, PairRunState::Paused);
+        assert_eq!(status.last_message, "Delete Guard triggered");
+        let blocked = status.blocked_deletions.as_ref().unwrap();
+        assert_eq!(blocked.local_paths, vec!["Docs/a.txt".to_string()]);
+        assert_eq!(blocked.remote_paths, vec!["Docs/b.txt".to_string()]);
+
+        clear_blocked_deletions(&db, "p1").unwrap();
+        assert!(!initial_pair_statuses(&cfg).contains_key("p1"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

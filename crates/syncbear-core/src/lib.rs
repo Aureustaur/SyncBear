@@ -660,6 +660,10 @@ pub struct AppConfig {
     /// sends nothing.
     #[serde(default = "default_true")]
     pub check_for_updates: bool,
+    /// Allow the Updates card to download and install a newer release after
+    /// the user clicks the install button. Off means only the release page opens.
+    #[serde(default)]
+    pub auto_update: bool,
     /// Soft memory cap for the whole app, in MB. Above this the kernel makes
     /// the app give memory back before it grows further.
     #[serde(default = "default_memory_soft_mb")]
@@ -690,6 +694,7 @@ impl Default for AppConfig {
             use_xwayland_for_tray: false,
             delete_guard: DeleteGuardConfig::default(),
             check_for_updates: true,
+            auto_update: false,
             memory_soft_limit_mb: default_memory_soft_mb(),
             memory_hard_limit_mb: default_memory_hard_mb(),
             memory_swap_limit_mb: default_memory_swap_mb(),
@@ -795,6 +800,84 @@ pub struct BaselineState {
     pub last_synced_at: Option<i64>,
 }
 
+/// Deletions blocked by Delete Guard, saved across app restarts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockedDeletionsRecord {
+    pub pair_id: String,
+    pub reason: String,
+    pub local_paths: Vec<String>,
+    pub remote_paths: Vec<String>,
+}
+
+pub fn save_blocked_deletions(
+    db_path: &Path,
+    record: &BlockedDeletionsRecord,
+) -> std::result::Result<(), String> {
+    let conn = open_state_db(db_path).map_err(|e| e.to_string())?;
+    let local_json = serde_json::to_string(&record.local_paths).map_err(|e| e.to_string())?;
+    let remote_json = serde_json::to_string(&record.remote_paths).map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO blocked_deletions
+            (pair_id, reason, local_paths_json, remote_paths_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(pair_id) DO UPDATE SET
+            reason = excluded.reason,
+            local_paths_json = excluded.local_paths_json,
+            remote_paths_json = excluded.remote_paths_json,
+            updated_at = excluded.updated_at",
+        params![
+            record.pair_id,
+            record.reason,
+            local_json,
+            remote_json,
+            now_epoch_secs() as i64
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn clear_blocked_deletions(
+    db_path: &Path,
+    pair_id: &str,
+) -> std::result::Result<(), String> {
+    let conn = open_state_db(db_path).map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM blocked_deletions WHERE pair_id = ?1",
+        params![pair_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn load_blocked_deletions(
+    db_path: &Path,
+    pair_id: &str,
+) -> std::result::Result<Option<BlockedDeletionsRecord>, String> {
+    let conn = open_state_db(db_path).map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT reason, local_paths_json, remote_paths_json
+             FROM blocked_deletions WHERE pair_id = ?1",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt.query(params![pair_id]).map_err(|e| e.to_string())?;
+    let Some(row) = rows.next().map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let reason: String = row.get(0).map_err(|e| e.to_string())?;
+    let local_json: String = row.get(1).map_err(|e| e.to_string())?;
+    let remote_json: String = row.get(2).map_err(|e| e.to_string())?;
+    let local_paths = serde_json::from_str(&local_json).map_err(|e| e.to_string())?;
+    let remote_paths = serde_json::from_str(&remote_json).map_err(|e| e.to_string())?;
+    Ok(Some(BlockedDeletionsRecord {
+        pair_id: pair_id.to_string(),
+        reason,
+        local_paths,
+        remote_paths,
+    }))
+}
+
 pub fn open_state_db(db_path: &Path) -> Result<Connection> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent).ok();
@@ -841,6 +924,13 @@ pub fn open_state_db(db_path: &Path) -> Result<Connection> {
             children TEXT NOT NULL,
             run_id INTEGER NOT NULL,
             PRIMARY KEY (cache_key, rel_dir)
+        );
+        CREATE TABLE IF NOT EXISTS blocked_deletions (
+            pair_id TEXT PRIMARY KEY,
+            reason TEXT NOT NULL,
+            local_paths_json TEXT NOT NULL,
+            remote_paths_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
         );
     ",
     )?;
@@ -1980,6 +2070,27 @@ mod tests {
             "{ not valid json"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn blocked_deletions_persist_until_cleared() {
+        let root = make_temp_dir("blocked-deletions");
+        let db = root.join("state.db");
+        let record = BlockedDeletionsRecord {
+            pair_id: "pair-1".into(),
+            reason: "Delete Guard triggered: 3 planned deletions exceed threshold of 2".into(),
+            local_paths: vec!["Docs/a.txt".into(), "Docs/b.txt".into()],
+            remote_paths: vec!["Server/c.txt".into()],
+        };
+        save_blocked_deletions(&db, &record).unwrap();
+        let loaded = load_blocked_deletions(&db, "pair-1")
+            .unwrap()
+            .expect("the blocked list should survive a reopen");
+        assert_eq!(loaded, record);
+
+        clear_blocked_deletions(&db, "pair-1").unwrap();
+        assert!(load_blocked_deletions(&db, "pair-1").unwrap().is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

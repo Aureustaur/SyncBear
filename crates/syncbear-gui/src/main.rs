@@ -41,6 +41,9 @@ enum UpdateState {
     Idle,
     Checking,
     Done(update_check::ReleaseInfo),
+    Installing { version: String },
+    Installed(String),
+    InstallFailed(String),
     Failed(String),
 }
 
@@ -129,6 +132,7 @@ struct SyncBearGui {
     dialog_tx: mpsc::Sender<DialogResult>,
     dialog_rx: Receiver<DialogResult>,
     update_rx: Option<Receiver<Result<update_check::ReleaseInfo, String>>>,
+    update_install_rx: Option<Receiver<Result<String, String>>>,
     update_state: UpdateState,
     logo_texture: Option<egui::TextureHandle>,
     sys_theme: SystemThemeSnapshot,
@@ -276,6 +280,7 @@ impl SyncBearGui {
             accounts: Vec::new(),
             accounts_cfg_rev: u64::MAX,
             update_rx: None,
+            update_install_rx: None,
             update_state: UpdateState::Idle,
             cfg_rev: 0,
         };
@@ -295,6 +300,22 @@ impl SyncBearGui {
             // Let the window draw before the first network use.
             std::thread::sleep(std::time::Duration::from_secs(3));
             let result = update_check::check_latest();
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Download and install a release in the background, after the user asks.
+    fn start_update_install(&mut self, info: update_check::ReleaseInfo, ctx: egui::Context) {
+        if self.update_install_rx.is_some() {
+            return;
+        }
+        let version = info.latest_version.clone();
+        let (tx, rx) = mpsc::channel();
+        self.update_install_rx = Some(rx);
+        self.update_state = UpdateState::Installing { version };
+        std::thread::spawn(move || {
+            let result = update_check::install_latest(&info);
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -1748,15 +1769,22 @@ impl SyncBearGui {
         });
 
         ui.add_space(10.0);
+        let mut install_request: Option<update_check::ReleaseInfo> = None;
         card.show(ui, |ui| {
             ui.strong("Updates");
             ui.add_space(4.0);
             let mut enabled = self.cfg.check_for_updates;
             if ui
-                .checkbox(&mut enabled, "Check for a newer release when SyncBear starts")
+                .checkbox(
+                    &mut enabled,
+                    "Check for a newer release when SyncBear starts",
+                )
                 .changed()
             {
                 self.cfg.check_for_updates = enabled;
+                if !enabled {
+                    self.cfg.auto_update = false;
+                }
                 self.save_config();
                 if enabled {
                     self.start_update_check(ui.ctx().clone());
@@ -1769,12 +1797,42 @@ impl SyncBearGui {
                 .small()
                 .color(self.applied_theme.muted_text),
             );
+            let mut auto_update = self.cfg.auto_update;
+            if ui
+                .add_enabled(
+                    self.cfg.check_for_updates,
+                    egui::Checkbox::new(
+                        &mut auto_update,
+                        "Automatic updates (download and install when I ask)",
+                    ),
+                )
+                .changed()
+            {
+                self.cfg.auto_update = auto_update;
+                self.save_config();
+                if auto_update
+                    && matches!(self.update_state, UpdateState::Idle | UpdateState::Failed(_))
+                {
+                    self.start_update_check(ui.ctx().clone());
+                }
+            }
+            ui.label(
+                egui::RichText::new(
+                    "When on, SyncBear can download a newer release, check its checksum, and install it beside this copy after you click Download & Install Update. Restart SyncBear to use it.",
+                )
+                .small()
+                .color(self.applied_theme.muted_text),
+            );
             match update_check::current_version() {
                 Some(version) => ui.label(format!("This build: {version}")),
                 None => ui.label("This build carries no version tag, so it cannot tell if it is old."),
             };
+            let installing = matches!(self.update_state, UpdateState::Installing { .. });
             ui.horizontal(|ui| {
-                if ui.button("Check now").clicked() {
+                if ui
+                    .add_enabled(!installing, egui::Button::new("Check now"))
+                    .clicked()
+                {
                     self.start_update_check(ui.ctx().clone());
                 }
                 match &self.update_state {
@@ -1806,13 +1864,54 @@ impl SyncBearGui {
                             self.applied_theme.muted_text
                         };
                         ui.label(egui::RichText::new(info.summary()).color(color));
+                        if info.newer_available == Some(true) && self.cfg.auto_update {
+                            if update_check::self_update_supported() {
+                                let btn = egui::Button::new("Download & Install Update")
+                                    .fill(self.applied_theme.accent);
+                                if ui.add(btn).clicked() {
+                                    install_request = Some(info.clone());
+                                }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Automatic install is not supported on this platform.",
+                                    )
+                                    .small()
+                                    .color(self.applied_theme.muted_text),
+                                );
+                            }
+                        } else if info.newer_available == Some(true) {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Turn on Automatic updates to install it from here.",
+                                )
+                                .small()
+                                .color(self.applied_theme.muted_text),
+                            );
+                        }
                         if ui.button("Open release page").clicked() {
                             update_check::open_release_page(&info.release_url);
                         }
                     }
+                    UpdateState::Installing { version } => {
+                        ui.spinner();
+                        ui.label(format!("Downloading and installing SyncBear {version}..."));
+                    }
+                    UpdateState::Installed(message) => {
+                        ui.colored_label(self.applied_theme.success, message);
+                    }
+                    UpdateState::InstallFailed(err) => {
+                        ui.colored_label(
+                            self.applied_theme.warning,
+                            format!("Update failed: {err}"),
+                        );
+                    }
                 }
             });
         });
+        if let Some(info) = install_request {
+            self.start_update_install(info, ctx.clone());
+        }
     }
 
     fn draw_activity_tab(&mut self, ui: &mut egui::Ui, snapshot: &RunnerSnapshot) {
@@ -3082,6 +3181,16 @@ impl eframe::App for SyncBearGui {
                 Err(mpsc::TryRecvError::Empty) => self.update_rx = Some(rx),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.update_state = UpdateState::Failed("the check stopped".into())
+                }
+            }
+        }
+        if let Some(rx) = self.update_install_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(message)) => self.update_state = UpdateState::Installed(message),
+                Ok(Err(err)) => self.update_state = UpdateState::InstallFailed(err),
+                Err(mpsc::TryRecvError::Empty) => self.update_install_rx = Some(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_state = UpdateState::InstallFailed("the update stopped".into())
                 }
             }
         }
