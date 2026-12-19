@@ -2039,12 +2039,26 @@ impl SyncBearGui {
         let selection_map = &mut self.deletion_selection;
         for entry in &entries {
             let selection = selection_map.entry(entry.pair_id.clone()).or_default();
-            selection
-                .local
-                .retain(|path| entry.blocked.local_paths.contains(path));
-            selection
-                .remote
-                .retain(|path| entry.blocked.remote_paths.contains(path));
+            if !selection.local.is_empty() {
+                let allowed: HashSet<&str> = entry
+                    .blocked
+                    .local_paths
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                selection.local.retain(|path| allowed.contains(path.as_str()));
+            }
+            if !selection.remote.is_empty() {
+                let allowed: HashSet<&str> = entry
+                    .blocked
+                    .remote_paths
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                selection
+                    .remote
+                    .retain(|path| allowed.contains(path.as_str()));
+            }
         }
 
         // Keep the action bar out of the scroll area so it stays visible with
@@ -2057,15 +2071,18 @@ impl SyncBearGui {
         action_card.show(ui, |ui| {
             for entry in &entries {
                 let selection = selection_map.entry(entry.pair_id.clone()).or_default();
-                let local_selected = selected_deletion_paths(
-                    &entry.blocked.local_paths,
-                    &selection.local,
-                );
-                let remote_selected = selected_deletion_paths(
-                    &entry.blocked.remote_paths,
-                    &selection.remote,
-                );
-                let selected_count = local_selected.len() + remote_selected.len();
+                let selected_count = entry
+                    .blocked
+                    .local_paths
+                    .iter()
+                    .filter(|path| selection.local.contains(*path))
+                    .count()
+                    + entry
+                        .blocked
+                        .remote_paths
+                        .iter()
+                        .filter(|path| selection.remote.contains(*path))
+                        .count();
                 let total = entry.blocked.local_paths.len() + entry.blocked.remote_paths.len();
                 ui.push_id(("deletion-actions", &entry.pair_id), |ui| {
                     ui.horizontal(|ui| {
@@ -2088,6 +2105,14 @@ impl SyncBearGui {
                                     .fill(theme.accent),
                                 );
                                 if approve.clicked() {
+                                    let local_selected = selected_deletion_paths(
+                                        &entry.blocked.local_paths,
+                                        &selection.local,
+                                    );
+                                    let remote_selected = selected_deletion_paths(
+                                        &entry.blocked.remote_paths,
+                                        &selection.remote,
+                                    );
                                     let _ = cmd_tx.send(RunnerCommand::ApproveDeletions {
                                         pair_id: entry.pair_id.clone(),
                                         local_paths: local_selected,
@@ -2120,6 +2145,11 @@ impl SyncBearGui {
                             },
                         );
                     });
+                    ui.label(
+                        egui::RichText::new(&entry.blocked.reason)
+                            .small()
+                            .color(theme.warning),
+                    );
                 });
             }
             ui.label(
@@ -2132,107 +2162,246 @@ impl SyncBearGui {
         });
         ui.add_space(8.0);
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for entry in entries {
-                    let selection = selection_map.entry(entry.pair_id.clone()).or_default();
-                    let total = entry.blocked.local_paths.len() + entry.blocked.remote_paths.len();
-                    let selected_before = entry
-                        .blocked
-                        .local_paths
-                        .iter()
-                        .filter(|path| selection.local.contains(*path))
-                        .count()
-                        + entry
-                            .blocked
-                            .remote_paths
-                            .iter()
-                            .filter(|path| selection.remote.contains(*path))
-                            .count();
-                    let card = egui::Frame::new()
-                        .fill(theme.card_bg)
-                        .stroke(theme.card_stroke)
-                        .corner_radius(8)
-                        .inner_margin(egui::Margin::same(12));
-                    ui.push_id(("deletion-pair", &entry.pair_id), |ui| {
-                        card.show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.strong(&entry.pair_name);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} planned deletion{}",
-                                        total,
-                                        if total == 1 { "" } else { "s" }
-                                    ))
-                                    .color(theme.warning),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let mut select_all = total > 0 && selected_before == total;
-                                        if ui.checkbox(&mut select_all, "Select all").changed() {
-                                            if select_all {
-                                                selection.local.extend(
-                                                    entry.blocked.local_paths.iter().cloned(),
-                                                );
-                                                selection.remote.extend(
-                                                    entry.blocked.remote_paths.iter().cloned(),
-                                                );
-                                            } else {
-                                                selection.local.clear();
-                                                selection.remote.clear();
-                                            }
-                                        }
-                                        if selected_before > 0 {
+        // Flatten the folder tree and render only visible rows. Painting every
+        // path in a large list exhausts GPU memory when a sync repaints often.
+        let mut side_paths: Vec<Vec<&str>> = Vec::new();
+        let mut rows: Vec<DeletionListRow<'_>> = Vec::new();
+        for (entry_index, entry) in entries.iter().enumerate() {
+            rows.push(DeletionListRow::PairHeader { entry_index });
+            push_deletion_rows(
+                entry_index,
+                false,
+                &entry.blocked.local_paths,
+                &mut side_paths,
+                &mut rows,
+            );
+            push_deletion_rows(
+                entry_index,
+                true,
+                &entry.blocked.remote_paths,
+                &mut side_paths,
+                &mut rows,
+            );
+        }
+        let row_height = ui.spacing().interact_size.y.max(22.0) + 4.0;
+        let total_rows = rows.len();
+        let list_card = egui::Frame::new()
+            .fill(theme.card_bg)
+            .stroke(theme.card_stroke)
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(12, 8));
+        list_card.show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show_rows(ui, row_height, total_rows, |ui, range| {
+                    for index in range {
+                        let row = &rows[index];
+                        ui.push_id(("deletion-row", index), |ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), row_height),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| match row {
+                                    DeletionListRow::PairHeader { entry_index } => {
+                                        let entry = &entries[*entry_index];
+                                        let selection = selection_map
+                                            .entry(entry.pair_id.clone())
+                                            .or_default();
+                                        let total = entry.blocked.local_paths.len()
+                                            + entry.blocked.remote_paths.len();
+                                        let selected = entry
+                                            .blocked
+                                            .local_paths
+                                            .iter()
+                                            .filter(|path| selection.local.contains(*path))
+                                            .count()
+                                            + entry
+                                                .blocked
+                                                .remote_paths
+                                                .iter()
+                                                .filter(|path| selection.remote.contains(*path))
+                                                .count();
+                                        ui.strong(&entry.pair_name);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{total} planned deletion{}",
+                                                if total == 1 { "" } else { "s" }
+                                            ))
+                                            .color(theme.warning),
+                                        );
+                                        if entry.running {
                                             ui.label(
-                                                egui::RichText::new(format!(
-                                                    "{selected_before} of {total} selected"
-                                                ))
-                                                .small()
-                                                .color(theme.muted_text),
+                                                egui::RichText::new("Syncing...")
+                                                    .small()
+                                                    .color(theme.warning),
                                             );
                                         }
-                                        if selected_before > 0 && selected_before < total {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let mut select_all =
+                                                    total > 0 && selected == total;
+                                                if ui
+                                                    .checkbox(&mut select_all, "Select all")
+                                                    .changed()
+                                                {
+                                                    if select_all {
+                                                        selection.local.extend(
+                                                            entry
+                                                                .blocked
+                                                                .local_paths
+                                                                .iter()
+                                                                .cloned(),
+                                                        );
+                                                        selection.remote.extend(
+                                                            entry
+                                                                .blocked
+                                                                .remote_paths
+                                                                .iter()
+                                                                .cloned(),
+                                                        );
+                                                    } else {
+                                                        selection.local.clear();
+                                                        selection.remote.clear();
+                                                    }
+                                                }
+                                                if selected > 0 {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{selected} of {total} selected"
+                                                        ))
+                                                        .small()
+                                                        .color(theme.muted_text),
+                                                    );
+                                                }
+                                                if selected > 0 && selected < total {
+                                                    ui.label(
+                                                        egui::RichText::new("(partial)")
+                                                            .small()
+                                                            .color(theme.warning),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    }
+                                    DeletionListRow::SideHeader { entry_index, remote } => {
+                                        let entry = &entries[*entry_index];
+                                        let (heading, endpoint) = if *remote {
+                                            ("Delete from target", &entry.target_label)
+                                        } else {
+                                            ("Delete from source", &entry.source_label)
+                                        };
+                                        ui.add_space(4.0);
+                                        ui.strong(format!("{heading}: {endpoint}"));
+                                    }
+                                    DeletionListRow::Folder {
+                                        entry_index,
+                                        remote,
+                                        depth,
+                                        full_path,
+                                        name,
+                                        side_index,
+                                        path_start,
+                                        path_end,
+                                    } => {
+                                        let entry = &entries[*entry_index];
+                                        let selection = selection_map
+                                            .entry(entry.pair_id.clone())
+                                            .or_default();
+                                        let selected = if *remote {
+                                            &mut selection.remote
+                                        } else {
+                                            &mut selection.local
+                                        };
+                                        let all_paths = side_paths
+                                            .get(*side_index)
+                                            .and_then(|paths| {
+                                                paths.get(*path_start..*path_end)
+                                            })
+                                            .unwrap_or(&[]);
+                                        let selected_count = all_paths
+                                            .iter()
+                                            .filter(|path| selected.contains(**path))
+                                            .count();
+                                        let all_selected =
+                                            !all_paths.is_empty()
+                                                && selected_count == all_paths.len();
+                                        let partial =
+                                            selected_count > 0 && !all_selected;
+                                        ui.add_space(*depth as f32 * 18.0);
+                                        ui.push_id(
+                                            ("deletion-folder", side_index, full_path),
+                                            |ui| {
+                                                let mut checked = all_selected;
+                                                if ui.checkbox(&mut checked, "").changed() {
+                                                    for path in all_paths {
+                                                        if checked {
+                                                            selected
+                                                                .insert((*path).to_string());
+                                                        } else {
+                                                            selected.remove(*path);
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                        );
+                                        ui.strong(format!("{name}/"));
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "({} file{})",
+                                                all_paths.len(),
+                                                if all_paths.len() == 1 {
+                                                    ""
+                                                } else {
+                                                    "s"
+                                                }
+                                            ))
+                                            .small()
+                                            .color(theme.muted_text),
+                                        );
+                                        if partial {
                                             ui.label(
                                                 egui::RichText::new("(partial)")
                                                     .small()
                                                     .color(theme.warning),
                                             );
                                         }
-                                    },
-                                );
-                            });
-                            ui.colored_label(theme.warning, &entry.blocked.reason);
-                            ui.add_space(4.0);
-                            if !entry.blocked.local_paths.is_empty() {
-                                render_deletion_side(
-                                    ui,
-                                    theme,
-                                    "source",
-                                    "Delete from source",
-                                    &entry.source_label,
-                                    &entry.blocked.local_paths,
-                                    &mut selection.local,
-                                );
-                            }
-                            if !entry.blocked.remote_paths.is_empty() {
-                                ui.add_space(4.0);
-                                render_deletion_side(
-                                    ui,
-                                    theme,
-                                    "target",
-                                    "Delete from target",
-                                    &entry.target_label,
-                                    &entry.blocked.remote_paths,
-                                    &mut selection.remote,
-                                );
-                            }
+                                    }
+                                    DeletionListRow::File {
+                                        entry_index,
+                                        remote,
+                                        depth,
+                                        path,
+                                    } => {
+                                        let entry = &entries[*entry_index];
+                                        let selection = selection_map
+                                            .entry(entry.pair_id.clone())
+                                            .or_default();
+                                        let selected = if *remote {
+                                            &mut selection.remote
+                                        } else {
+                                            &mut selection.local
+                                        };
+                                        ui.add_space(*depth as f32 * 18.0);
+                                        ui.push_id(("deletion-file", path), |ui| {
+                                            let mut checked = selected.contains(*path);
+                                            if ui.checkbox(&mut checked, "").changed() {
+                                                if checked {
+                                                    selected.insert((*path).to_string());
+                                                } else {
+                                                    selected.remove(*path);
+                                                }
+                                            }
+                                        });
+                                        ui.label(
+                                            egui::RichText::new(*path).monospace(),
+                                        );
+                                    }
+                                },
+                            );
                         });
-                    });
-                    ui.add_space(8.0);
-                }
-            });
+                    }
+                });
+        });
     }
 
     fn draw_conflicts_tab(&mut self, ui: &mut egui::Ui, snapshot: &RunnerSnapshot) {
@@ -3621,10 +3790,124 @@ fn build_deletion_tree(paths: &[String]) -> DeletionFolderNode<'_> {
     root
 }
 
-fn collect_deletion_paths<'a>(node: &'a DeletionFolderNode<'a>, out: &mut Vec<&'a str>) {
-    out.extend(node.paths.iter().copied());
-    for child in node.folders.values() {
-        collect_deletion_paths(child, out);
+enum DeletionListRow<'a> {
+    PairHeader {
+        entry_index: usize,
+    },
+    SideHeader {
+        entry_index: usize,
+        remote: bool,
+    },
+    Folder {
+        entry_index: usize,
+        remote: bool,
+        depth: usize,
+        full_path: String,
+        name: &'a str,
+        side_index: usize,
+        path_start: usize,
+        path_end: usize,
+    },
+    File {
+        entry_index: usize,
+        remote: bool,
+        depth: usize,
+        path: &'a str,
+    },
+}
+
+fn push_deletion_rows<'a>(
+    entry_index: usize,
+    remote: bool,
+    paths: &'a [String],
+    side_paths: &mut Vec<Vec<&'a str>>,
+    rows: &mut Vec<DeletionListRow<'a>>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    let side_index = side_paths.len();
+    side_paths.push(Vec::with_capacity(paths.len()));
+    rows.push(DeletionListRow::SideHeader {
+        entry_index,
+        remote,
+    });
+    let tree = build_deletion_tree(paths);
+    let ordered = &mut side_paths[side_index];
+    for (name, child) in &tree.folders {
+        flatten_deletion_folder(
+            child,
+            name,
+            name,
+            0,
+            entry_index,
+            remote,
+            side_index,
+            ordered,
+            rows,
+        );
+    }
+    for path in &tree.paths {
+        ordered.push(*path);
+        rows.push(DeletionListRow::File {
+            entry_index,
+            remote,
+            depth: 0,
+            path,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flatten_deletion_folder<'a>(
+    node: &DeletionFolderNode<'a>,
+    name: &'a str,
+    full_path: &str,
+    depth: usize,
+    entry_index: usize,
+    remote: bool,
+    side_index: usize,
+    ordered_paths: &mut Vec<&'a str>,
+    rows: &mut Vec<DeletionListRow<'a>>,
+) {
+    let row_index = rows.len();
+    let path_start = ordered_paths.len();
+    rows.push(DeletionListRow::Folder {
+        entry_index,
+        remote,
+        depth,
+        full_path: full_path.to_string(),
+        name,
+        side_index,
+        path_start,
+        path_end: path_start,
+    });
+    for path in &node.paths {
+        ordered_paths.push(*path);
+        rows.push(DeletionListRow::File {
+            entry_index,
+            remote,
+            depth: depth + 1,
+            path,
+        });
+    }
+    for (child_name, child) in &node.folders {
+        let child_path = format!("{full_path}/{child_name}");
+        flatten_deletion_folder(
+            child,
+            child_name,
+            &child_path,
+            depth + 1,
+            entry_index,
+            remote,
+            side_index,
+            ordered_paths,
+            rows,
+        );
+    }
+    let path_end = ordered_paths.len();
+    if let Some(DeletionListRow::Folder { path_end: end, .. }) = rows.get_mut(row_index) {
+        *end = path_end;
     }
 }
 
@@ -3634,119 +3917,6 @@ fn selected_deletion_paths(paths: &[String], selected: &HashSet<String>) -> Vec<
         .filter(|path| selected.contains(*path))
         .cloned()
         .collect()
-}
-
-fn render_deletion_side(
-    ui: &mut egui::Ui,
-    theme: AppliedTheme,
-    side_key: &str,
-    heading: &str,
-    endpoint: &str,
-    paths: &[String],
-    selected: &mut HashSet<String>,
-) {
-    ui.strong(format!("{heading}: {endpoint}"));
-    let root = build_deletion_tree(paths);
-    for (name, child) in &root.folders {
-        render_deletion_folder(ui, theme, side_key, name, child, 0, selected);
-    }
-    for path in &root.paths {
-        render_deletion_path(ui, side_key, path, selected, 0);
-    }
-}
-
-fn render_deletion_folder<'a>(
-    ui: &mut egui::Ui,
-    theme: AppliedTheme,
-    side_key: &str,
-    full_path: &str,
-    node: &'a DeletionFolderNode<'a>,
-    depth: usize,
-    selected: &mut HashSet<String>,
-) {
-    let name = full_path.rsplit('/').next().unwrap_or(full_path);
-    let mut all_paths = Vec::new();
-    collect_deletion_paths(node, &mut all_paths);
-    let selected_count = all_paths
-        .iter()
-        .filter(|path| selected.contains(**path))
-        .count();
-    let all_selected = selected_count == all_paths.len();
-    let partial = selected_count > 0 && !all_selected;
-    ui.horizontal(|ui| {
-        if depth > 0 {
-            ui.add_space(depth as f32 * 18.0);
-        }
-        ui.push_id(("deletion-folder", side_key, full_path), |ui| {
-            let mut checked = all_selected;
-            if ui.checkbox(&mut checked, "").changed() {
-                for path in &all_paths {
-                    if checked {
-                        selected.insert((*path).to_string());
-                    } else {
-                        selected.remove(*path);
-                    }
-                }
-            }
-        });
-        ui.strong(format!("{name}/"));
-        ui.label(
-            egui::RichText::new(format!(
-                "({} file{})",
-                all_paths.len(),
-                if all_paths.len() == 1 { "" } else { "s" }
-            ))
-            .small()
-            .color(theme.muted_text),
-        );
-        if partial {
-            ui.label(
-                egui::RichText::new("(partial)")
-                    .small()
-                    .color(theme.warning),
-            );
-        }
-    });
-    for path in &node.paths {
-        render_deletion_path(ui, side_key, path, selected, depth + 1);
-    }
-    for (child_name, child) in &node.folders {
-        let child_path = format!("{full_path}/{child_name}");
-        render_deletion_folder(
-            ui,
-            theme,
-            side_key,
-            &child_path,
-            child,
-            depth + 1,
-            selected,
-        );
-    }
-}
-
-fn render_deletion_path(
-    ui: &mut egui::Ui,
-    side_key: &str,
-    path: &str,
-    selected: &mut HashSet<String>,
-    depth: usize,
-) {
-    ui.horizontal(|ui| {
-        if depth > 0 {
-            ui.add_space(depth as f32 * 18.0);
-        }
-        ui.push_id(("deletion-file", side_key, path), |ui| {
-            let mut checked = selected.contains(path);
-            if ui.checkbox(&mut checked, "").changed() {
-                if checked {
-                    selected.insert(path.to_string());
-                } else {
-                    selected.remove(path);
-                }
-            }
-        });
-        ui.label(egui::RichText::new(path).monospace());
-    });
 }
 
 fn endpoint_label(ep: &Endpoint) -> String {
@@ -4568,21 +4738,42 @@ mod deletion_tree_tests {
         assert_eq!(docs.paths, vec!["Docs/root.txt"]);
         let work = docs.folders.get("Work").expect("Docs/Work folder");
         let deep = work.folders.get("Deep").expect("Docs/Work/Deep folder");
+        assert_eq!(deep.paths, vec!["Docs/Work/Deep/notes.txt"]);
 
-        let mut deep_paths = Vec::new();
-        collect_deletion_paths(deep, &mut deep_paths);
-        assert_eq!(deep_paths, vec!["Docs/Work/Deep/notes.txt"]);
+        let mut side_paths = Vec::new();
+        let mut rows = Vec::new();
+        push_deletion_rows(0, true, &paths, &mut side_paths, &mut rows);
+        let folder_paths = |want: &str| -> Vec<&str> {
+            rows.iter()
+                .find_map(|row| match row {
+                    DeletionListRow::Folder {
+                        full_path,
+                        side_index,
+                        path_start,
+                        path_end,
+                        ..
+                    } if full_path == want => Some(
+                        side_paths[*side_index][*path_start..*path_end].to_vec(),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing folder {want}"))
+        };
 
-        let mut work_paths = Vec::new();
-        collect_deletion_paths(work, &mut work_paths);
+        assert_eq!(folder_paths("Docs/Work/Deep"), vec!["Docs/Work/Deep/notes.txt"]);
+        let work_paths = folder_paths("Docs/Work");
         assert_eq!(work_paths.len(), 2);
         assert!(work_paths.contains(&"Docs/Work/plan.txt"));
         assert!(work_paths.contains(&"Docs/Work/Deep/notes.txt"));
 
-        let mut docs_paths = Vec::new();
-        collect_deletion_paths(docs, &mut docs_paths);
+        let docs_paths = folder_paths("Docs");
         assert_eq!(docs_paths.len(), 4);
         assert!(!docs_paths.contains(&"loose.txt"));
+
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            DeletionListRow::File { path: "loose.txt", depth: 0, .. }
+        )));
     }
 }
 

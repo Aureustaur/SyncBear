@@ -154,6 +154,7 @@ impl ScanCounter {
 pub struct BufferPool {
     chunk_permits: Arc<Semaphore>,
     transfer_permits: Arc<Semaphore>,
+    operation_permits: Arc<Semaphore>,
     chunk_size: usize,
     total_chunks: usize,
     limiter: Option<Arc<BandwidthLimiter>>,
@@ -176,6 +177,7 @@ impl BufferPool {
         Ok(Self {
             chunk_permits: Arc::new(Semaphore::new(total_chunks)),
             transfer_permits: Arc::new(Semaphore::new(budget.max_concurrent_transfers)),
+            operation_permits: Arc::new(Semaphore::new(budget.max_concurrent_transfers)),
             chunk_size: budget.chunk_bytes(),
             total_chunks,
             limiter,
@@ -228,6 +230,14 @@ impl BufferPool {
         &self,
     ) -> std::result::Result<OwnedSemaphorePermit, tokio::sync::AcquireError> {
         self.chunk_permits.clone().acquire_owned().await
+    }
+
+    /// Bound how many engine operations run at the same time. This is separate
+    /// from transfer permits because a transfer also takes one of those.
+    pub async fn acquire_operation(
+        &self,
+    ) -> std::result::Result<OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        self.operation_permits.clone().acquire_owned().await
     }
 
     pub fn chunk_size(&self) -> usize {

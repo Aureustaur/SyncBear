@@ -1503,6 +1503,10 @@ async fn execute_transfer_ops(
         let bytes_done_c = Arc::clone(&bytes_done);
 
         join_set.spawn(async move {
+            let _op_permit = pool_c
+                .acquire_operation()
+                .await
+                .map_err(|e| format!("operation semaphore closed: {e}"))?;
             let op_rel = match &op {
                 EngineOp::Upload { rel_path, .. }
                 | EngineOp::Download { rel_path, .. }

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.10] - 2026-12-19
+
+### Fixed
+
+- **Deletion approval crash:** the Deletions tab now renders only visible rows with a virtualized list, so approving a large blocked list does not exhaust GPU memory and crash the window. Selection cleanup and counts no longer scan the full list for every selected path.
+- **Mass deletion load:** sync operations now use a bounded concurrency limit, so approving thousands of remote deletions does not start thousands of HTTP requests at once.
+- **Blocked reason placement:** the blocked deletion reason now appears in the fixed approval bar.
+
 ## [1.2.9] - 2026-12-19
 
 ### Fixed
