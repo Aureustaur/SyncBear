@@ -430,9 +430,59 @@ fn install_binary(staged: &Path, destination: &Path) -> Result<(), String> {
         return Err(write_error(destination, &err));
     }
     if had_old {
+        // Windows keeps the old running app locked until it exits, so this
+        // remove can fail there. The next start cleans the leftover file.
         let _ = std::fs::remove_file(&backup_path);
     }
     Ok(())
+}
+
+/// Remove syncbear update backups and staging files left in the app folder.
+///
+/// The old running binary cannot be deleted on Windows until it exits, so a
+/// `.syncbear-gui.old-<pid>` file can stay behind after an update. It is only
+/// an old copy, safe to remove once the new app starts.
+pub fn cleanup_update_files() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let _ = cleanup_update_files_in(dir);
+}
+
+fn cleanup_update_files_in(dir: &Path) -> std::io::Result<usize> {
+    let mut removed = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if is_update_temp_name(name) && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+fn is_update_temp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix("syncbear") else {
+        return false;
+    };
+    let rest = rest.strip_prefix("-gui").unwrap_or(rest);
+    let rest = rest.strip_prefix(".exe").unwrap_or(rest);
+    let Some(pid) = rest
+        .strip_prefix(".old-")
+        .or_else(|| rest.strip_prefix(".new-"))
+    else {
+        return false;
+    };
+    !pid.is_empty() && pid.chars().all(|ch| ch.is_ascii_digit())
 }
 
 fn write_error(destination: &Path, err: &std::io::Error) -> String {
@@ -544,6 +594,45 @@ mod tests {
         assert!(parse_checksum("").is_err());
         assert!(parse_checksum("not-a-hash archive.tar.gz").is_err());
         assert!(parse_checksum(&"z".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn only_updater_temp_files_are_removed() {
+        let root = std::env::temp_dir().join(format!(
+            "syncbear-update-cleanup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let temp_names = [
+            ".syncbear-gui.old-1234",
+            ".syncbear-gui.exe.old-1234",
+            ".syncbear.old-99",
+            ".syncbear-gui.new-1234",
+        ];
+        let keep_names = [
+            ".syncbear-gui",
+            ".syncbear-gui.old-abc",
+            "syncbear-gui.old-1234",
+            "syncbear-gui",
+            ".syncbear-gui.old-1234.bak",
+            ".syncbear.old-.new-7",
+            "other.txt",
+        ];
+        for name in temp_names.iter().chain(keep_names.iter()) {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        assert_eq!(cleanup_update_files_in(&root).unwrap(), 4);
+        for name in temp_names {
+            assert!(!root.join(name).exists(), "{name} should be removed");
+        }
+        for name in keep_names {
+            assert!(root.join(name).exists(), "{name} should stay");
+        }
+        assert!(is_update_temp_name(".syncbear.new-0"));
+        assert!(is_update_temp_name(".syncbear.exe.old-0"));
+        assert!(!is_update_temp_name(".syncbear-gui.old-12x"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.6] - 2026-12-19
+
+### Fixed
+
+- **Leftover update backup files:** SyncBear now removes leftover updater backup and staging files beside its binaries when the app starts. On Windows, the old running app can stay locked until it exits, so its `.syncbear-gui.old-<pid>` file can remain after an update. Cleanup removes only SyncBear updater file names and leaves other files alone.
+
 ## [1.2.5] - 2026-12-18
 
 ### Added

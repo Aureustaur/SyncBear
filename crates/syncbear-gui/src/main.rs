@@ -148,6 +148,9 @@ struct SyncBearGui {
 
 impl SyncBearGui {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // Windows can leave an old running binary behind after an update;
+        // clean only SyncBear update backup files once the new app starts.
+        update_check::cleanup_update_files();
         let cfg_path = AppConfig::default_config_path();
         let cfg = AppConfig::load_or_default(&cfg_path);
         let sys_theme = probe_system_theme();
