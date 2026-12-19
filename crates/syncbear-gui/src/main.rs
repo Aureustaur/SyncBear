@@ -15,14 +15,14 @@ use dialogs::{
 
 use eframe::egui;
 use runner::{
-    spawn_runner, EndpointSecret, PairRate, PairRunState, PairRuntimeStatus, RunnerCommand,
-    RunnerHandle, RunnerSnapshot,
+    spawn_runner, BlockedDeletions, EndpointSecret, PairRate, PairRunState, PairRuntimeStatus,
+    RunnerCommand, RunnerHandle, RunnerSnapshot,
 };
 use selective::{
     format_bytes, has_excluded_descendant, is_node_checked, toggle_node_selection, ItemPresence,
 };
 use single_instance::{InstanceEvent, InstanceGuard};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -144,6 +144,23 @@ struct SyncBearGui {
     accounts: Vec<accounts::AccountRow>,
     accounts_cfg_rev: u64,
     cfg_rev: u64,
+    /// Paths ticked on the Deletions tab, per pair and side.
+    deletion_selection: HashMap<String, PairDeletionSelection>,
+}
+
+#[derive(Default)]
+struct PairDeletionSelection {
+    local: HashSet<String>,
+    remote: HashSet<String>,
+}
+
+struct DeletionsView {
+    pair_id: String,
+    pair_name: String,
+    source_label: String,
+    target_label: String,
+    running: bool,
+    blocked: BlockedDeletions,
 }
 
 impl SyncBearGui {
@@ -286,6 +303,7 @@ impl SyncBearGui {
             update_install_rx: None,
             update_state: UpdateState::Idle,
             cfg_rev: 0,
+            deletion_selection: HashMap::new(),
         };
         if app.cfg.check_for_updates {
             app.start_update_check(cc.egui_ctx.clone());
@@ -1966,34 +1984,42 @@ impl SyncBearGui {
     }
 
     fn draw_deletions_tab(&mut self, ui: &mut egui::Ui, snapshot: &RunnerSnapshot) {
+        let theme = self.applied_theme;
         ui.heading("Planned Deletions");
         ui.label(
             egui::RichText::new(
-                "Files that Delete Guard blocked from being deleted. The list shows which side each deletion would come from.",
+                "Files that Delete Guard blocked from being deleted. Tick files or folders to approve. Only selected paths run on the next sync; the others stay blocked.",
             )
             .small()
-            .color(self.applied_theme.muted_text),
+            .color(theme.muted_text),
         );
         ui.add_space(6.0);
 
-        let entries: Vec<_> = self
+        let entries: Vec<DeletionsView> = self
             .cfg
             .pairs
             .iter()
             .filter_map(|pair| {
-                let blocked = snapshot
-                    .pair_statuses
-                    .get(&pair.id)?
-                    .blocked_deletions
-                    .as_ref()?;
-                Some((pair, blocked))
+                let status = snapshot.pair_statuses.get(&pair.id)?;
+                let blocked = status.blocked_deletions.as_ref()?.clone();
+                Some(DeletionsView {
+                    pair_id: pair.id.clone(),
+                    pair_name: pair.name.clone(),
+                    source_label: endpoint_label(&pair.source),
+                    target_label: endpoint_label(&pair.target),
+                    running: matches!(
+                        status.state,
+                        PairRunState::Syncing | PairRunState::Starting
+                    ),
+                    blocked,
+                })
             })
             .collect();
 
         if entries.is_empty() {
             let card = egui::Frame::new()
-                .fill(self.applied_theme.card_bg)
-                .stroke(self.applied_theme.card_stroke)
+                .fill(theme.card_bg)
+                .stroke(theme.card_stroke)
                 .corner_radius(8)
                 .inner_margin(egui::Margin::same(18));
             card.show(ui, |ui| {
@@ -2002,59 +2028,176 @@ impl SyncBearGui {
                     egui::RichText::new(
                         "When a sync pauses at the mass-deletion limit, this tab lists every file it would delete and the side it would delete from.",
                     )
-                    .color(self.applied_theme.muted_text),
+                    .color(theme.muted_text),
                 );
             });
             return;
         }
 
+        let cmd_tx = self.runner.cmd_tx.clone();
+        let selection_map = &mut self.deletion_selection;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for (pair, blocked) in entries {
-                    let total = blocked.local_paths.len() + blocked.remote_paths.len();
+                for entry in entries {
+                    let selection = selection_map.entry(entry.pair_id.clone()).or_default();
+                    selection
+                        .local
+                        .retain(|path| entry.blocked.local_paths.contains(path));
+                    selection
+                        .remote
+                        .retain(|path| entry.blocked.remote_paths.contains(path));
+                    let total = entry.blocked.local_paths.len() + entry.blocked.remote_paths.len();
+                    let selected_before = entry
+                        .blocked
+                        .local_paths
+                        .iter()
+                        .filter(|path| selection.local.contains(*path))
+                        .count()
+                        + entry
+                            .blocked
+                            .remote_paths
+                            .iter()
+                            .filter(|path| selection.remote.contains(*path))
+                            .count();
                     let card = egui::Frame::new()
-                        .fill(self.applied_theme.card_bg)
-                        .stroke(self.applied_theme.card_stroke)
+                        .fill(theme.card_bg)
+                        .stroke(theme.card_stroke)
                         .corner_radius(8)
                         .inner_margin(egui::Margin::same(12));
-                    card.show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.strong(&pair.name);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} planned deletion{}",
-                                    total,
-                                    if total == 1 { "" } else { "s" }
-                                ))
-                                .color(self.applied_theme.warning),
-                            );
-                        });
-                        ui.colored_label(self.applied_theme.warning, &blocked.reason);
-                        ui.add_space(4.0);
-                        if !blocked.local_paths.is_empty() {
-                            ui.strong(format!(
-                                "Delete from source: {}",
-                                endpoint_label(&pair.source)
-                            ));
-                            for path in &blocked.local_paths {
+                    ui.push_id(("deletion-pair", &entry.pair_id), |ui| {
+                        card.show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.strong(&entry.pair_name);
                                 ui.label(
-                                    egui::RichText::new(format!("  - {path}")).monospace(),
+                                    egui::RichText::new(format!(
+                                        "{} planned deletion{}",
+                                        total,
+                                        if total == 1 { "" } else { "s" }
+                                    ))
+                                    .color(theme.warning),
                                 );
-                            }
-                        }
-                        if !blocked.remote_paths.is_empty() {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let mut select_all = total > 0 && selected_before == total;
+                                        if ui.checkbox(&mut select_all, "Select all").changed() {
+                                            if select_all {
+                                                selection.local.extend(
+                                                    entry.blocked.local_paths.iter().cloned(),
+                                                );
+                                                selection.remote.extend(
+                                                    entry.blocked.remote_paths.iter().cloned(),
+                                                );
+                                            } else {
+                                                selection.local.clear();
+                                                selection.remote.clear();
+                                            }
+                                        }
+                                        if selected_before > 0 {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{selected_before} of {total} selected"
+                                                ))
+                                                .small()
+                                                .color(theme.muted_text),
+                                            );
+                                        }
+                                        if selected_before > 0 && selected_before < total {
+                                            ui.label(
+                                                egui::RichText::new("(partial)")
+                                                    .small()
+                                                    .color(theme.warning),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                            ui.colored_label(theme.warning, &entry.blocked.reason);
                             ui.add_space(4.0);
-                            ui.strong(format!(
-                                "Delete from target: {}",
-                                endpoint_label(&pair.target)
-                            ));
-                            for path in &blocked.remote_paths {
-                                ui.label(
-                                    egui::RichText::new(format!("  - {path}")).monospace(),
+                            if !entry.blocked.local_paths.is_empty() {
+                                render_deletion_side(
+                                    ui,
+                                    theme,
+                                    "source",
+                                    "Delete from source",
+                                    &entry.source_label,
+                                    &entry.blocked.local_paths,
+                                    &mut selection.local,
                                 );
                             }
-                        }
+                            if !entry.blocked.remote_paths.is_empty() {
+                                ui.add_space(4.0);
+                                render_deletion_side(
+                                    ui,
+                                    theme,
+                                    "target",
+                                    "Delete from target",
+                                    &entry.target_label,
+                                    &entry.blocked.remote_paths,
+                                    &mut selection.remote,
+                                );
+                            }
+                            ui.add_space(6.0);
+                            let local_selected: Vec<String> = entry
+                                .blocked
+                                .local_paths
+                                .iter()
+                                .filter(|path| selection.local.contains(*path))
+                                .cloned()
+                                .collect();
+                            let remote_selected: Vec<String> = entry
+                                .blocked
+                                .remote_paths
+                                .iter()
+                                .filter(|path| selection.remote.contains(*path))
+                                .cloned()
+                                .collect();
+                            let selected_count =
+                                local_selected.len() + remote_selected.len();
+                            ui.horizontal(|ui| {
+                                let approve = ui.add_enabled(
+                                    !entry.running && selected_count > 0,
+                                    egui::Button::new(format!(
+                                        "Approve selected ({selected_count})"
+                                    )),
+                                );
+                                if approve.clicked() {
+                                    let _ = cmd_tx.send(RunnerCommand::ApproveDeletions {
+                                        pair_id: entry.pair_id.clone(),
+                                        local_paths: local_selected,
+                                        remote_paths: remote_selected,
+                                    });
+                                    selection.local.clear();
+                                    selection.remote.clear();
+                                }
+                                if entry.running {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "This pair is syncing. Approve deletions after it finishes.",
+                                        )
+                                        .small()
+                                        .color(theme.muted_text),
+                                    );
+                                } else if selected_count == 0 {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Tick one or more files or folders to approve.",
+                                        )
+                                        .small()
+                                        .color(theme.muted_text),
+                                    );
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Selected paths run on the next sync. Unselected paths stay blocked.",
+                                        )
+                                        .small()
+                                        .color(theme.muted_text),
+                                    );
+                                }
+                            });
+                        });
                     });
                     ui.add_space(8.0);
                 }
@@ -3424,6 +3567,149 @@ fn direction_label(d: SyncDirection) -> &'static str {
     }
 }
 
+#[derive(Default)]
+struct DeletionFolderNode<'a> {
+    folders: BTreeMap<&'a str, DeletionFolderNode<'a>>,
+    paths: Vec<&'a str>,
+}
+
+fn build_deletion_tree(paths: &[String]) -> DeletionFolderNode<'_> {
+    let mut root = DeletionFolderNode::default();
+    for path in paths {
+        let mut parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        parts.pop();
+        let mut node = &mut root;
+        for folder in parts {
+            node = node.folders.entry(folder).or_default();
+        }
+        node.paths.push(path.as_str());
+    }
+    root
+}
+
+fn collect_deletion_paths<'a>(node: &'a DeletionFolderNode<'a>, out: &mut Vec<&'a str>) {
+    out.extend(node.paths.iter().copied());
+    for child in node.folders.values() {
+        collect_deletion_paths(child, out);
+    }
+}
+
+fn render_deletion_side(
+    ui: &mut egui::Ui,
+    theme: AppliedTheme,
+    side_key: &str,
+    heading: &str,
+    endpoint: &str,
+    paths: &[String],
+    selected: &mut HashSet<String>,
+) {
+    ui.strong(format!("{heading}: {endpoint}"));
+    let root = build_deletion_tree(paths);
+    for (name, child) in &root.folders {
+        render_deletion_folder(ui, theme, side_key, name, child, 0, selected);
+    }
+    for path in &root.paths {
+        render_deletion_path(ui, side_key, path, selected, 0);
+    }
+}
+
+fn render_deletion_folder<'a>(
+    ui: &mut egui::Ui,
+    theme: AppliedTheme,
+    side_key: &str,
+    full_path: &str,
+    node: &'a DeletionFolderNode<'a>,
+    depth: usize,
+    selected: &mut HashSet<String>,
+) {
+    let name = full_path.rsplit('/').next().unwrap_or(full_path);
+    let mut all_paths = Vec::new();
+    collect_deletion_paths(node, &mut all_paths);
+    let selected_count = all_paths
+        .iter()
+        .filter(|path| selected.contains(**path))
+        .count();
+    let all_selected = selected_count == all_paths.len();
+    let partial = selected_count > 0 && !all_selected;
+    ui.horizontal(|ui| {
+        if depth > 0 {
+            ui.add_space(depth as f32 * 18.0);
+        }
+        ui.push_id(("deletion-folder", side_key, full_path), |ui| {
+            let mut checked = all_selected;
+            if ui.checkbox(&mut checked, "").changed() {
+                for path in &all_paths {
+                    if checked {
+                        selected.insert((*path).to_string());
+                    } else {
+                        selected.remove(*path);
+                    }
+                }
+            }
+        });
+        ui.strong(format!("{name}/"));
+        ui.label(
+            egui::RichText::new(format!(
+                "({} file{})",
+                all_paths.len(),
+                if all_paths.len() == 1 { "" } else { "s" }
+            ))
+            .small()
+            .color(theme.muted_text),
+        );
+        if partial {
+            ui.label(
+                egui::RichText::new("(partial)")
+                    .small()
+                    .color(theme.warning),
+            );
+        }
+    });
+    for path in &node.paths {
+        render_deletion_path(ui, side_key, path, selected, depth + 1);
+    }
+    for (child_name, child) in &node.folders {
+        let child_path = format!("{full_path}/{child_name}");
+        render_deletion_folder(
+            ui,
+            theme,
+            side_key,
+            &child_path,
+            child,
+            depth + 1,
+            selected,
+        );
+    }
+}
+
+fn render_deletion_path(
+    ui: &mut egui::Ui,
+    side_key: &str,
+    path: &str,
+    selected: &mut HashSet<String>,
+    depth: usize,
+) {
+    ui.horizontal(|ui| {
+        if depth > 0 {
+            ui.add_space(depth as f32 * 18.0);
+        }
+        ui.push_id(("deletion-file", side_key, path), |ui| {
+            let mut checked = selected.contains(path);
+            if ui.checkbox(&mut checked, "").changed() {
+                if checked {
+                    selected.insert(path.to_string());
+                } else {
+                    selected.remove(path);
+                }
+            }
+        });
+        ui.label(egui::RichText::new(path).monospace());
+    });
+}
+
 fn endpoint_label(ep: &Endpoint) -> String {
     match ep {
         Endpoint::Local { path } => format!("Local({})", path.display()),
@@ -4222,6 +4508,42 @@ mod launch_tests {
 
         let _ = handle.cmd_tx.send(RunnerCommand::Shutdown);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod deletion_tree_tests {
+    use super::*;
+
+    #[test]
+    fn nested_folders_have_their_own_path_sets() {
+        let paths = vec![
+            "Docs/root.txt".to_string(),
+            "Docs/Work/plan.txt".to_string(),
+            "Docs/Work/Deep/notes.txt".to_string(),
+            "Docs/Home/list.txt".to_string(),
+            "loose.txt".to_string(),
+        ];
+        let tree = build_deletion_tree(&paths);
+        let docs = tree.folders.get("Docs").expect("Docs folder");
+        assert_eq!(docs.paths, vec!["Docs/root.txt"]);
+        let work = docs.folders.get("Work").expect("Docs/Work folder");
+        let deep = work.folders.get("Deep").expect("Docs/Work/Deep folder");
+
+        let mut deep_paths = Vec::new();
+        collect_deletion_paths(deep, &mut deep_paths);
+        assert_eq!(deep_paths, vec!["Docs/Work/Deep/notes.txt"]);
+
+        let mut work_paths = Vec::new();
+        collect_deletion_paths(work, &mut work_paths);
+        assert_eq!(work_paths.len(), 2);
+        assert!(work_paths.contains(&"Docs/Work/plan.txt"));
+        assert!(work_paths.contains(&"Docs/Work/Deep/notes.txt"));
+
+        let mut docs_paths = Vec::new();
+        collect_deletion_paths(docs, &mut docs_paths);
+        assert_eq!(docs_paths.len(), 4);
+        assert!(!docs_paths.contains(&"loose.txt"));
     }
 }
 

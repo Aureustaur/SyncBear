@@ -18,8 +18,9 @@ pub use engine::{
     cleanup_deselected_local_only, preview_sync_pair, preview_sync_pair_async,
     preview_sync_pair_async_with_guard, preview_sync_pair_with_guard, run_sync_pair,
     run_sync_pair_async, run_sync_pair_async_with_options, run_sync_pair_async_with_progress,
-    run_sync_pair_async_with_scan,
-    run_sync_pair_with_guard, SelectiveCleanupReport, SyncPlanPreview, SyncProgress,
+    run_sync_pair_async_with_scan, run_sync_pair_async_with_scan_approved,
+    run_sync_pair_with_guard, run_sync_pair_with_guard_and_approvals, SelectiveCleanupReport,
+    SyncPlanPreview, SyncProgress,
 };
 pub use providers::{
     build_driver, list_endpoint_dir_children, list_endpoint_subdirs, test_endpoint_connection,
@@ -44,7 +45,7 @@ pub fn build_http_client() -> std::result::Result<reqwest::Client, String> {
 
 use rusqlite::{params, Connection, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -798,6 +799,15 @@ pub struct BaselineState {
     pub remote_etag: Option<String>,
     pub status: String,
     pub last_synced_at: Option<i64>,
+}
+
+/// Blocked deletions the user selected to approve for the next sync.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovedDeletions {
+    /// Relative paths to delete from the source endpoint.
+    pub local: HashSet<String>,
+    /// Relative paths to delete from the target endpoint.
+    pub remote: HashSet<String>,
 }
 
 /// Deletions blocked by Delete Guard, saved across app restarts.

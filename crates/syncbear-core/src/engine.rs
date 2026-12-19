@@ -4,8 +4,8 @@ use crate::{
     conflict_path_for, delete_file_state, is_conflict_copy_path, is_path_excluded,
     load_pair_file_states,
     normalize_rel_path, now_epoch_secs, open_state_db, upsert_synced_state, BaselineState,
-    BufferPool, DeleteGuardConfig, DeletePolicy, RamBudget, ScanCounter, SyncDirection, SyncPair,
-    SyncReport,
+    ApprovedDeletions, BufferPool, DeleteGuardConfig, DeletePolicy, RamBudget, ScanCounter,
+    SyncDirection, SyncPair, SyncReport,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -304,6 +304,31 @@ pub fn run_sync_pair_with_guard(
     ))
 }
 
+/// Blocking entrypoint that lets selected blocked deletions run.
+pub fn run_sync_pair_with_guard_and_approvals(
+    db_path: &Path,
+    pair: &SyncPair,
+    budget: &RamBudget,
+    guard: &DeleteGuardConfig,
+    approvals: &ApprovedDeletions,
+) -> Result<SyncReport, String> {
+    let pool = BufferPool::from_budget(budget)?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(budget.worker_threads)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+    rt.block_on(run_sync_pair_async_with_scan_approved(
+        db_path,
+        pair,
+        &pool,
+        guard,
+        None,
+        ScanCounter::new(),
+        approvals,
+    ))
+}
+
 /// Async entrypoint executing any `SyncPair` bounded by `BufferPool`.
 pub async fn run_sync_pair_async(
     db_path: &Path,
@@ -354,7 +379,12 @@ pub async fn preview_sync_pair_async_with_guard(
 ) -> Result<SyncPlanPreview, String> {
     // A preview reads no file content, so it needs no buffer pool.
     let planned = plan_pair_ops(db_path, pair, true, None, None).await?;
-    let (filtered_ops, mut report) = apply_delete_guard(planned.transfer_ops, planned.report, guard);
+    let (filtered_ops, mut report) = apply_delete_guard(
+        planned.transfer_ops,
+        planned.report,
+        guard,
+        &ApprovedDeletions::default(),
+    );
     let mut preview = SyncPlanPreview {
         pair_id: pair.id.clone(),
         pair_name: pair.name.clone(),
@@ -437,6 +467,28 @@ pub async fn run_sync_pair_async_with_scan(
     progress_tx: Option<mpsc::UnboundedSender<SyncProgress>>,
     scan: Arc<ScanCounter>,
 ) -> Result<SyncReport, String> {
+    run_sync_pair_async_with_scan_approved(
+        db_path,
+        pair,
+        pool,
+        guard,
+        progress_tx,
+        scan,
+        &ApprovedDeletions::default(),
+    )
+    .await
+}
+
+/// Run a sync with selected blocked deletions approved by the user.
+pub async fn run_sync_pair_async_with_scan_approved(
+    db_path: &Path,
+    pair: &SyncPair,
+    pool: &BufferPool,
+    guard: &DeleteGuardConfig,
+    progress_tx: Option<mpsc::UnboundedSender<SyncProgress>>,
+    scan: Arc<ScanCounter>,
+    approvals: &ApprovedDeletions,
+) -> Result<SyncReport, String> {
     let planned = plan_pair_ops(db_path, pair, false, Some(scan), Some(pool)).await?;
     if planned.report.paused_reason.is_some() {
         return Ok(planned.report);
@@ -445,7 +497,7 @@ pub async fn run_sync_pair_async_with_scan(
     let src_driver = planned.src_driver;
     let dst_driver = planned.dst_driver;
     let (transfer_ops, mut report) =
-        apply_delete_guard(planned.transfer_ops, planned.report, guard);
+        apply_delete_guard(planned.transfer_ops, planned.report, guard, approvals);
     if report.paused_reason.is_some() {
         return Ok(report);
     }
@@ -455,7 +507,9 @@ pub async fn run_sync_pair_async_with_scan(
     write_metadata_states(db_path, &pair.id, metadata_ops).await?;
     crate::memory_trace("sync: after baseline write");
 
-    let move_to_trash = guard.policy == DeletePolicy::MoveToTrash;
+    // An explicit approval under Block all deletions goes to Trash, not a
+    // permanent delete. Only the PermanentDelete policy deletes directly.
+    let move_to_trash = guard.policy != DeletePolicy::PermanentDelete;
     crate::memory_trace("sync: before exec");
     let (counts, op_errors) = execute_transfer_ops(
         &pair.id,
@@ -1106,10 +1160,19 @@ fn record_planned_deletions(report: &mut SyncReport, ops: &[EngineOp]) {
     }
 }
 
+fn is_approved_deletion(op: &EngineOp, approvals: &ApprovedDeletions) -> bool {
+    match op {
+        EngineOp::DeleteLocal { rel_path, .. } => approvals.local.contains(rel_path),
+        EngineOp::DeleteRemote { rel_path, .. } => approvals.remote.contains(rel_path),
+        _ => false,
+    }
+}
+
 fn apply_delete_guard(
     ops: Vec<EngineOp>,
     mut report: SyncReport,
     guard: &DeleteGuardConfig,
+    approvals: &ApprovedDeletions,
 ) -> (Vec<EngineOp>, SyncReport) {
     let delete_count = ops
         .iter()
@@ -1120,20 +1183,31 @@ fn apply_delete_guard(
     }
 
     if guard.policy == DeletePolicy::ProtectNoDelete {
-        record_planned_deletions(&mut report, &ops);
         let mut kept = Vec::with_capacity(ops.len());
         let mut blocked = 0usize;
         for op in ops {
-            match op {
+            match &op {
                 EngineOp::DeleteLocal { rel_path, .. }
-                | EngineOp::DeleteRemote { rel_path, .. } => {
+                    if !approvals.local.contains(rel_path) =>
+                {
                     blocked += 1;
                     report.skipped += 1;
+                    report.planned_delete_local.push(rel_path.clone());
                     report.warnings.push(format!(
                         "Delete Guard blocked deletion of '{rel_path}'"
                     ));
                 }
-                other => kept.push(other),
+                EngineOp::DeleteRemote { rel_path, .. }
+                    if !approvals.remote.contains(rel_path) =>
+                {
+                    blocked += 1;
+                    report.skipped += 1;
+                    report.planned_delete_remote.push(rel_path.clone());
+                    report.warnings.push(format!(
+                        "Delete Guard blocked deletion of '{rel_path}'"
+                    ));
+                }
+                _ => kept.push(op),
             }
         }
         if blocked > 0 {
@@ -1143,16 +1217,65 @@ fn apply_delete_guard(
     }
 
     let limit = guard.max_deletions_per_run.max(1);
-    if guard.bulk_guard_enabled && delete_count > limit {
-        record_planned_deletions(&mut report, &ops);
-        let msg = format!(
-            "Delete Guard triggered for [{}]: {} planned deletions exceed threshold of {} (no files deleted)",
-            report.pair_name, delete_count, limit
-        );
-        warn!("{msg}");
-        report.paused_reason = Some(msg.clone());
-        report.warnings.push(msg);
-        return (Vec::new(), report);
+    let unapproved_delete_count = ops
+        .iter()
+        .filter(|op| {
+            matches!(op, EngineOp::DeleteLocal { .. } | EngineOp::DeleteRemote { .. })
+                && !is_approved_deletion(op, approvals)
+        })
+        .count();
+    if guard.bulk_guard_enabled && unapproved_delete_count > limit {
+        let approved_delete_count = delete_count - unapproved_delete_count;
+        if approved_delete_count == 0 {
+            record_planned_deletions(&mut report, &ops);
+            let msg = format!(
+                "Delete Guard triggered for [{}]: {} planned deletions exceed threshold of {} (no files deleted)",
+                report.pair_name, delete_count, limit
+            );
+            warn!("{msg}");
+            report.paused_reason = Some(msg.clone());
+            report.warnings.push(msg);
+            return (Vec::new(), report);
+        }
+
+        // Run the user's approved deletions, keep other transfers, and leave
+        // every unapproved deletion blocked for a later approval.
+        let mut kept = Vec::with_capacity(ops.len());
+        let mut blocked = 0usize;
+        for op in ops {
+            match &op {
+                EngineOp::DeleteLocal { rel_path, .. }
+                    if !approvals.local.contains(rel_path) =>
+                {
+                    blocked += 1;
+                    report.skipped += 1;
+                    report.planned_delete_local.push(rel_path.clone());
+                    report.warnings.push(format!(
+                        "Delete Guard blocked deletion of '{rel_path}'"
+                    ));
+                }
+                EngineOp::DeleteRemote { rel_path, .. }
+                    if !approvals.remote.contains(rel_path) =>
+                {
+                    blocked += 1;
+                    report.skipped += 1;
+                    report.planned_delete_remote.push(rel_path.clone());
+                    report.warnings.push(format!(
+                        "Delete Guard blocked deletion of '{rel_path}'"
+                    ));
+                }
+                _ => kept.push(op),
+            }
+        }
+        if blocked > 0 {
+            warn!(
+                pair = %report.pair_name,
+                blocked,
+                approved = approved_delete_count,
+                "Delete Guard ran approved deletions and kept the rest blocked"
+            );
+        }
+        return (kept, report);
     }
 
     (ops, report)
@@ -2068,6 +2191,87 @@ mod tests {
         assert!(p_bulk.paused_reason.is_some());
         assert_eq!(p_bulk.delete_local.len(), 3);
         assert!(p_bulk.delete_remote.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_delete_guard_runs_only_approved_deletions_when_more_remain() {
+        let root = std::env::temp_dir().join(format!("syncbear-delapprove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let db = root.join("state.db");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("f1.txt"), b"1").unwrap();
+        std::fs::write(src.join("f2.txt"), b"2").unwrap();
+        std::fs::write(src.join("f3.txt"), b"3").unwrap();
+
+        let pair = SyncPair {
+            id: "dg-approve".into(),
+            name: "Delete Guard Approve Pair".into(),
+            enabled: true,
+            direction: SyncDirection::Bidirectional,
+            source: Endpoint::Local { path: src.clone() },
+            target: Endpoint::Local { path: dst.clone() },
+            db_path_override: None,
+            ignore_patterns: vec![],
+            excluded_paths: vec![],
+            poll_interval_secs: 60,
+            start_on_launch: true,
+        };
+        run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
+        for name in ["f1.txt", "f2.txt", "f3.txt"] {
+            std::fs::remove_file(dst.join(name)).unwrap();
+        }
+
+        let guard = DeleteGuardConfig {
+            policy: DeletePolicy::PermanentDelete,
+            bulk_guard_enabled: true,
+            max_deletions_per_run: 1,
+        };
+        let one_approved = ApprovedDeletions {
+            local: ["f1.txt".to_string()].into_iter().collect(),
+            remote: HashSet::new(),
+        };
+        let first = run_sync_pair_with_guard_and_approvals(
+            &db,
+            &pair,
+            &RamBudget::default(),
+            &guard,
+            &one_approved,
+        )
+        .unwrap();
+        assert!(first.paused_reason.is_none());
+        assert_eq!(first.deleted_local, 1);
+        assert!(!src.join("f1.txt").exists());
+        assert!(src.join("f2.txt").exists());
+        assert!(src.join("f3.txt").exists());
+        assert_eq!(first.planned_delete_local.len(), 2);
+        assert!(!first.planned_delete_local.contains(&"f1.txt".into()));
+        assert!(first.planned_delete_local.contains(&"f2.txt".into()));
+        assert!(first.planned_delete_local.contains(&"f3.txt".into()));
+
+        let rest_approved = ApprovedDeletions {
+            local: ["f2.txt".to_string(), "f3.txt".to_string()]
+                .into_iter()
+                .collect(),
+            remote: HashSet::new(),
+        };
+        let second = run_sync_pair_with_guard_and_approvals(
+            &db,
+            &pair,
+            &RamBudget::default(),
+            &guard,
+            &rest_approved,
+        )
+        .unwrap();
+        assert!(second.paused_reason.is_none());
+        assert_eq!(second.deleted_local, 2);
+        assert!(second.planned_delete_local.is_empty());
+        assert!(!src.join("f2.txt").exists());
+        assert!(!src.join("f3.txt").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -13,8 +13,9 @@ use syncbear_core::timeparse::format_utc_compact;
 use syncbear_core::{
     build_driver, clear_blocked_deletions, cleanup_deselected_local_only, credentials,
     load_blocked_deletions, preview_sync_pair_async_with_guard, resolve_conflict,
-    run_sync_pair_async_with_scan, save_blocked_deletions, scan_pair_conflicts,
-    start_pair_watcher, AppConfig, BlockedDeletionsRecord, BufferPool, ConflictRecord,
+    run_sync_pair_async_with_scan_approved, save_blocked_deletions, scan_pair_conflicts,
+    start_pair_watcher, AppConfig, ApprovedDeletions, BlockedDeletionsRecord, BufferPool,
+    ConflictRecord,
     ConflictResolution, DeletePolicy, DirChild, Endpoint, LaunchSyncMode, PairWatcherHandle,
     ScanCounter, SyncPair, SyncPlanPreview, SyncProgress, SyncReport,
 };
@@ -266,6 +267,12 @@ pub struct RunnerSnapshot {
 pub enum RunnerCommand {
     SyncAll,
     SyncPair(String),
+    /// Run a pair after the user approved selected blocked deletions.
+    ApproveDeletions {
+        pair_id: String,
+        local_paths: Vec<String>,
+        remote_paths: Vec<String>,
+    },
     PreviewPair(String),
     ReloadConfig,
     SetPaused(bool),
@@ -473,6 +480,7 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                         &ctx,
                                         &done_tx,
                                         &mut running,
+                                        ApprovedDeletions::default(),
                                     );
                                 }
                             }
@@ -534,6 +542,7 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                                 &ctx,
                                                 &done_tx,
                                                 &mut running,
+                                                ApprovedDeletions::default(),
                                             ) {
                                                 started += 1;
                                             }
@@ -558,6 +567,26 @@ pub fn spawn_runner(initial_cfg: AppConfig, ctx: egui::Context) -> RunnerHandle 
                                         &ctx,
                                         &done_tx,
                                         &mut running,
+                                    );
+                                }
+                                Some(RunnerCommand::ApproveDeletions {
+                                    pair_id,
+                                    local_paths,
+                                    remote_paths,
+                                }) => {
+                                    let approvals = ApprovedDeletions {
+                                        local: local_paths.into_iter().collect(),
+                                        remote: remote_paths.into_iter().collect(),
+                                    };
+                                    last_run_by_pair.insert(pair_id.clone(), Instant::now());
+                                    start_pair_by_id_with_approvals(
+                                        &cfg_clone,
+                                        &pair_id,
+                                        &status_tx,
+                                        &ctx,
+                                        &done_tx,
+                                        &mut running,
+                                        approvals,
                                     );
                                 }
                                 Some(RunnerCommand::CancelPair(pair_id)) => {
@@ -1367,7 +1396,15 @@ fn start_launch_pairs(
         if !picked.contains(&pair.id) {
             continue;
         }
-        if start_pair_sync(cfg_snap.clone(), pair, status_tx, ctx, done_tx, running) {
+        if start_pair_sync(
+            cfg_snap.clone(),
+            pair,
+            status_tx,
+            ctx,
+            done_tx,
+            running,
+            ApprovedDeletions::default(),
+        ) {
             started += 1;
         }
     }
@@ -1437,6 +1474,7 @@ fn start_pair_sync(
     ctx: &egui::Context,
     done_tx: &mpsc::UnboundedSender<String>,
     running: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    approvals: ApprovedDeletions,
 ) -> bool {
     if running.contains_key(&pair.id) {
         return false;
@@ -1455,7 +1493,7 @@ fn start_pair_sync(
     let ctx_task = ctx.clone();
     let done = done_tx.clone();
     let handle = tokio::spawn(async move {
-        execute_pair_with_status(&cfg, &pair, &status, &ctx_task).await;
+        execute_pair_with_status(&cfg, &pair, &status, &ctx_task, approvals).await;
         let _ = done.send(id_for_task);
     });
     running.insert(id_for_map, handle);
@@ -1470,6 +1508,26 @@ fn start_pair_by_id(
     done_tx: &mpsc::UnboundedSender<String>,
     running: &mut HashMap<String, tokio::task::JoinHandle<()>>,
 ) -> bool {
+    start_pair_by_id_with_approvals(
+        shared_cfg,
+        pair_id,
+        status_tx,
+        ctx,
+        done_tx,
+        running,
+        ApprovedDeletions::default(),
+    )
+}
+
+fn start_pair_by_id_with_approvals(
+    shared_cfg: &Arc<RwLock<AppConfig>>,
+    pair_id: &str,
+    status_tx: &watch::Sender<RunnerSnapshot>,
+    ctx: &egui::Context,
+    done_tx: &mpsc::UnboundedSender<String>,
+    running: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    approvals: ApprovedDeletions,
+) -> bool {
     let (cfg, pair) = {
         let snap = shared_cfg.read().expect("cfg lock");
         (
@@ -1480,7 +1538,7 @@ fn start_pair_by_id(
     let Some(pair) = pair else {
         return false;
     };
-    start_pair_sync(cfg, pair, status_tx, ctx, done_tx, running)
+    start_pair_sync(cfg, pair, status_tx, ctx, done_tx, running, approvals)
 }
 
 async fn execute_pair_with_status(
@@ -1488,6 +1546,7 @@ async fn execute_pair_with_status(
     pair: &SyncPair,
     status_tx: &watch::Sender<RunnerSnapshot>,
     ctx: &egui::Context,
+    approvals: ApprovedDeletions,
 ) {
     // Keep the blocked list in view while this run works. A finished run
     // replaces it, or clears it when nothing is blocked any more.
@@ -1580,13 +1639,14 @@ async fn execute_pair_with_status(
         }
     });
 
-    let outcome = run_sync_pair_async_with_scan(
+    let outcome = run_sync_pair_async_with_scan_approved(
         db_path,
         pair,
         &pool,
         &cfg.delete_guard,
         Some(prog_tx),
         scan,
+        &approvals,
     )
     .await;
     let _ = prog_task.await;
@@ -1795,6 +1855,14 @@ fn status_from_report(r: &SyncReport) -> PairRuntimeStatus {
         return PairRuntimeStatus {
             state: PairRunState::Paused,
             last_message: reason.clone(),
+            blocked_deletions,
+            ..Default::default()
+        };
+    }
+    if let Some(blocked) = &blocked_deletions {
+        return PairRuntimeStatus {
+            state: PairRunState::Paused,
+            last_message: blocked.reason.clone(),
             blocked_deletions,
             ..Default::default()
         };

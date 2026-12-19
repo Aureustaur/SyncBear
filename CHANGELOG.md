@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.7] - 2026-12-19
+
+### Added
+
+- **Approve blocked deletions:** the **Deletions** tab now has a checkbox for each blocked path, a **Select all** checkbox for each pair, and a nested folder tree with a checkbox at every folder level. A folder checkbox selects all files below that folder, while a nested subfolder checkbox selects only that subfolder. **Approve selected** runs the next sync with only the ticked paths approved; unselected deletions stay blocked and remain in the list. Approved deletions go to Trash under the block-all policy, and delete permanently only when that policy is selected.
+
 ## [1.2.6] - 2026-12-19
 
 ### Fixed
