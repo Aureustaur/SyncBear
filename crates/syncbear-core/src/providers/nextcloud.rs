@@ -75,6 +75,35 @@ fn validate_http_url(raw: &str, label: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::LOCKED
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn retry_delay(attempt: u32, retry_after_header: Option<&str>) -> Duration {
+    const MAX_DELAY: Duration = Duration::from_secs(10);
+    if let Some(raw) = retry_after_header
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_secs(secs).min(MAX_DELAY);
+    }
+    let exp_ms = 250u64.saturating_mul(1u64.checked_shl(attempt.min(16)).unwrap_or(u64::MAX));
+    Duration::from_millis(exp_ms).min(MAX_DELAY)
+}
+
+fn retry_after_str(resp: &reqwest::Response) -> Option<&str> {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+}
+
 fn url_origin(parsed: &Url) -> String {
     format!(
         "{}://{}{}",
@@ -323,31 +352,55 @@ impl NextcloudClient {
     ) -> Result<Vec<NextcloudEntry>, String> {
         let method = Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
         let url = self.build_url(dir_rel, true);
-        let resp = self
-            .apply_auth(
-                self.http
-                    .request(method, &url)
-                    .header("Depth", "1")
-                    .header(CONTENT_TYPE, "application/xml; charset=utf-8")
-                    .body(PROPFIND_BODY),
-            )
-            .send()
-            .await
-            .map_err(|e| format!("PROPFIND {url} failed: {e}"))?;
+        const MAX_ATTEMPTS: u32 = 4;
+        for attempt in 0..MAX_ATTEMPTS {
+            let resp = match self
+                .apply_auth(
+                    self.http
+                        .request(method.clone(), &url)
+                        .header("Depth", "1")
+                        .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+                        .body(PROPFIND_BODY),
+                )
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        tokio::time::sleep(retry_delay(attempt, None)).await;
+                        continue;
+                    }
+                    return Err(format!("PROPFIND {url} failed: {e}"));
+                }
+            };
 
-        let status = resp.status();
-        if status == StatusCode::NOT_FOUND && dir_rel.is_empty() {
-            return Ok(Vec::new());
-        }
-        if status != StatusCode::MULTI_STATUS && !status.is_success() {
-            return Err(format!("PROPFIND {url} returned HTTP {status}"));
-        }
+            let status = resp.status();
+            if status == StatusCode::NOT_FOUND && dir_rel.is_empty() {
+                return Ok(Vec::new());
+            }
+            if is_retryable_status(status) && attempt + 1 < MAX_ATTEMPTS {
+                let delay = retry_delay(attempt, retry_after_str(&resp));
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            if status != StatusCode::MULTI_STATUS && !status.is_success() {
+                return Err(format!("PROPFIND {url} returned HTTP {status}"));
+            }
 
-        let xml = resp
-            .text()
-            .await
-            .map_err(|e| format!("failed reading PROPFIND body: {e}"))?;
-        parse_propfind_xml(&xml, dav_prefix)
+            let xml = match resp.text().await {
+                Ok(text) => text,
+                Err(e) => {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        tokio::time::sleep(retry_delay(attempt, None)).await;
+                        continue;
+                    }
+                    return Err(format!("failed reading PROPFIND body: {e}"));
+                }
+            };
+            return parse_propfind_xml(&xml, dav_prefix);
+        }
+        Err(format!("PROPFIND {url} exhausted retries"))
     }
 
     pub async fn ensure_parent_dirs(&self, rel_path: &str) -> Result<(), String> {
@@ -407,22 +460,39 @@ impl NextcloudClient {
 
     async fn mkcol_url(&self, url: &str) -> Result<(), String> {
         let method = Method::from_bytes(b"MKCOL").map_err(|e| e.to_string())?;
-        let resp = self
-            .apply_auth(self.http.request(method, url))
-            .send()
-            .await
-            .map_err(|e| format!("MKCOL {url} failed: {e}"))?;
+        const MAX_ATTEMPTS: u32 = 4;
+        for attempt in 0..MAX_ATTEMPTS {
+            let resp = match self
+                .apply_auth(self.http.request(method.clone(), url))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        tokio::time::sleep(retry_delay(attempt, None)).await;
+                        continue;
+                    }
+                    return Err(format!("MKCOL {url} failed: {e}"));
+                }
+            };
 
-        let status = resp.status();
-        // 201 Created, 405 Method Not Allowed (already exists), 301/302 redirect.
-        if status.is_success()
-            || status == StatusCode::METHOD_NOT_ALLOWED
-            || status.is_redirection()
-        {
-            Ok(())
-        } else {
-            Err(format!("MKCOL {url} returned HTTP {status}"))
+            let status = resp.status();
+            // 201 Created, 405 Method Not Allowed (already exists), 301/302 redirect.
+            if status.is_success()
+                || status == StatusCode::METHOD_NOT_ALLOWED
+                || status.is_redirection()
+            {
+                return Ok(());
+            }
+            if is_retryable_status(status) && attempt + 1 < MAX_ATTEMPTS {
+                let delay = retry_delay(attempt, retry_after_str(&resp));
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            return Err(format!("MKCOL {url} returned HTTP {status}"));
         }
+        Err(format!("MKCOL {url} exhausted retries"))
     }
 
     pub async fn download_file(
@@ -444,68 +514,92 @@ impl NextcloudClient {
         }
 
         let url = self.build_url(rel_path, false);
-        let resp = self
-            .apply_auth(self.http.get(&url))
-            .send()
-            .await
-            .map_err(|e| format!("GET {url} failed: {e}"))?;
-
-        if !resp.status().is_success() {
-            return Err(format!("GET {url} returned HTTP {}", resp.status()));
-        }
-
         let tmp_path = temp_path_for(local_dst);
-        let mut writer = tokio::fs::File::create(&tmp_path)
-            .await
-            .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
-
-        let mut total: u64 = 0;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk_res) = stream.next().await {
-            let _chunk_permit = pool
-                .acquire_chunk()
-                .await
-                .map_err(|e| format!("chunk semaphore closed: {e}"))?;
-            let chunk = match chunk_res {
-                Ok(b) => b,
+        const MAX_ATTEMPTS: u32 = 3;
+        for attempt in 0..MAX_ATTEMPTS {
+            let resp = match self.apply_auth(self.http.get(&url)).send().await {
+                Ok(r) => r,
                 Err(e) => {
-                    drop(writer);
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                    return Err(format!("stream read {url}: {e}"));
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        tokio::time::sleep(retry_delay(attempt, None)).await;
+                        continue;
+                    }
+                    return Err(format!("GET {url} failed: {e}"));
                 }
             };
-            if let Err(e) = writer.write_all(&chunk).await {
+
+            let status = resp.status();
+            if is_retryable_status(status) && attempt + 1 < MAX_ATTEMPTS {
+                let delay = retry_delay(attempt, retry_after_str(&resp));
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(format!("GET {url} returned HTTP {status}"));
+            }
+
+            let mut writer = tokio::fs::File::create(&tmp_path)
+                .await
+                .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+
+            let mut total: u64 = 0;
+            let mut stream = resp.bytes_stream();
+            let mut stream_err: Option<String> = None;
+            while let Some(chunk_res) = stream.next().await {
+                let _chunk_permit = pool
+                    .acquire_chunk()
+                    .await
+                    .map_err(|e| format!("chunk semaphore closed: {e}"))?;
+                let chunk = match chunk_res {
+                    Ok(b) => b,
+                    Err(e) => {
+                        stream_err = Some(format!("stream read {url}: {e}"));
+                        break;
+                    }
+                };
+                if let Err(e) = writer.write_all(&chunk).await {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(format!("write {}: {e}", tmp_path.display()));
+                }
+                pool.throttle_bytes(chunk.len()).await;
+                total += chunk.len() as u64;
+            }
+            if let Some(err) = stream_err {
                 drop(writer);
                 let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err(format!("write {}: {e}", tmp_path.display()));
+                if attempt + 1 < MAX_ATTEMPTS {
+                    tokio::time::sleep(retry_delay(attempt, None)).await;
+                    continue;
+                }
+                return Err(err);
             }
-            pool.throttle_bytes(chunk.len()).await;
-            total += chunk.len() as u64;
-        }
 
-        if let Err(e) = writer.flush().await {
-            drop(writer);
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(format!("flush {}: {e}", tmp_path.display()));
-        }
+            if let Err(e) = writer.flush().await {
+                drop(writer);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(format!("flush {}: {e}", tmp_path.display()));
+            }
 
-        if let Some(ms) = expected_mtime_ms.filter(|&m| m > 0) {
-            let std_file = writer.into_std().await;
-            let _ = std_file.set_modified(UNIX_EPOCH + Duration::from_millis(ms as u64));
-        } else {
-            drop(writer);
-        }
+            if let Some(ms) = expected_mtime_ms.filter(|&m| m > 0) {
+                let std_file = writer.into_std().await;
+                let _ = std_file.set_modified(UNIX_EPOCH + Duration::from_millis(ms as u64));
+            } else {
+                drop(writer);
+            }
 
-        if let Err(e) = tokio::fs::rename(&tmp_path, local_dst).await {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(format!(
-                "rename {} -> {}: {e}",
-                tmp_path.display(),
-                local_dst.display()
-            ));
-        }
+            if let Err(e) = tokio::fs::rename(&tmp_path, local_dst).await {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(format!(
+                    "rename {} -> {}: {e}",
+                    tmp_path.display(),
+                    local_dst.display()
+                ));
+            }
 
-        Ok(total)
+            return Ok(total);
+        }
+        Err(format!("GET {url} exhausted retries"))
     }
 
     pub async fn upload_file(
@@ -525,94 +619,128 @@ impl NextcloudClient {
             .await
             .map_err(|e| format!("stat {}: {e}", local_src.display()))?;
         let content_len = meta.len();
-        let src_path = local_src.to_path_buf();
         let chunk_size = pool.chunk_size().max(4096);
-        let pool_c = pool.clone();
+        let url = self.build_url(rel_path, false);
 
-        let (tx, rx) = mpsc::channel::<Result<ChunkItem, std::io::Error>>(2);
-        let reader_handle = tokio::spawn(async move {
-            let mut file = match tokio::fs::File::open(&src_path).await {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
-            };
-            loop {
-                let Ok(permit) = pool_c.acquire_chunk().await else {
-                    break;
+        const MAX_ATTEMPTS: u32 = 3;
+        for attempt in 0..MAX_ATTEMPTS {
+            let src_path = local_src.to_path_buf();
+            let pool_c = pool.clone();
+
+            let (tx, rx) = mpsc::channel::<Result<ChunkItem, std::io::Error>>(2);
+            let reader_handle = tokio::spawn(async move {
+                let mut file = match tokio::fs::File::open(&src_path).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        return;
+                    }
                 };
-                let mut buf = vec![0u8; chunk_size];
-                match file.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        pool_c.throttle_bytes(n).await;
-                        buf.truncate(n);
-                        if tx
-                            .send(Ok(ChunkItem {
-                                bytes: Bytes::from(buf),
-                                _permit: permit,
-                            }))
-                            .await
-                            .is_err()
-                        {
+                loop {
+                    let Ok(permit) = pool_c.acquire_chunk().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; chunk_size];
+                    match file.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            pool_c.throttle_bytes(n).await;
+                            buf.truncate(n);
+                            if tx
+                                .send(Ok(ChunkItem {
+                                    bytes: Bytes::from(buf),
+                                    _permit: permit,
+                                }))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e)).await;
                             break;
                         }
                     }
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        break;
-                    }
                 }
+            });
+
+            let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                match rx.recv().await {
+                    Some(Ok(item)) => Some((Ok::<Bytes, std::io::Error>(item.bytes), rx)),
+                    Some(Err(err)) => Some((Err(err), rx)),
+                    None => None,
+                }
+            });
+
+            let resp_res = self
+                .apply_auth(
+                    self.http
+                        .put(&url)
+                        .header(CONTENT_LENGTH, content_len)
+                        .body(reqwest::Body::wrap_stream(body_stream)),
+                )
+                .send()
+                .await;
+
+            let _ = reader_handle.await;
+
+            let resp = match resp_res {
+                Ok(r) => r,
+                Err(e) => {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        tokio::time::sleep(retry_delay(attempt, None)).await;
+                        continue;
+                    }
+                    return Err(format!("PUT {url} failed: {e}"));
+                }
+            };
+
+            let status = resp.status();
+            if is_retryable_status(status) && attempt + 1 < MAX_ATTEMPTS {
+                let delay = retry_delay(attempt, retry_after_str(&resp));
+                tokio::time::sleep(delay).await;
+                continue;
             }
-        });
-
-        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
-            match rx.recv().await {
-                Some(Ok(item)) => Some((Ok::<Bytes, std::io::Error>(item.bytes), rx)),
-                Some(Err(err)) => Some((Err(err), rx)),
-                None => None,
+            if !status.is_success() {
+                return Err(format!("PUT {url} returned HTTP {status}"));
             }
-        });
-
-        let url = self.build_url(rel_path, false);
-        let resp = self
-            .apply_auth(
-                self.http
-                    .put(&url)
-                    .header(CONTENT_LENGTH, content_len)
-                    .body(reqwest::Body::wrap_stream(body_stream)),
-            )
-            .send()
-            .await
-            .map_err(|e| format!("PUT {url} failed: {e}"))?;
-
-        let _ = reader_handle.await;
-
-        if !resp.status().is_success() {
-            return Err(format!("PUT {url} returned HTTP {}", resp.status()));
+            let etag = resp
+                .headers()
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim_matches('"').to_string());
+            return Ok(etag);
         }
-        let etag = resp
-            .headers()
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim_matches('"').to_string());
-        Ok(etag)
+        Err(format!("PUT {url} exhausted retries"))
     }
 
     pub async fn delete_remote(&self, rel_path: &str) -> Result<(), String> {
         let url = self.build_url(rel_path, false);
-        let resp = self
-            .apply_auth(self.http.delete(&url))
-            .send()
-            .await
-            .map_err(|e| format!("DELETE {url} failed: {e}"))?;
-        let status = resp.status();
-        if status.is_success() || status == StatusCode::NOT_FOUND {
-            Ok(())
-        } else {
-            Err(format!("DELETE {url} returned HTTP {status}"))
+        const MAX_ATTEMPTS: u32 = 4;
+        for attempt in 0..MAX_ATTEMPTS {
+            let resp = match self.apply_auth(self.http.delete(&url)).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        tokio::time::sleep(retry_delay(attempt, None)).await;
+                        continue;
+                    }
+                    return Err(format!("DELETE {url} failed: {e}"));
+                }
+            };
+            let status = resp.status();
+            if status.is_success() || status == StatusCode::NOT_FOUND {
+                return Ok(());
+            }
+            if is_retryable_status(status) && attempt + 1 < MAX_ATTEMPTS {
+                let delay = retry_delay(attempt, retry_after_str(&resp));
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            return Err(format!("DELETE {url} returned HTTP {status}"));
         }
+        Err(format!("DELETE {url} exhausted retries"))
     }
 }
 
@@ -1375,5 +1503,26 @@ mod listing_walk_tests {
             // Root and the folder without an etag.
             assert_eq!(tree.requests() - before, 2);
         });
+    }
+
+    #[test]
+    fn retry_helpers_classify_transient_statuses_and_cap_backoff() {
+        assert!(is_retryable_status(StatusCode::LOCKED));
+        assert!(is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(is_retryable_status(StatusCode::BAD_GATEWAY));
+        assert!(is_retryable_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(is_retryable_status(StatusCode::GATEWAY_TIMEOUT));
+        assert!(!is_retryable_status(StatusCode::NOT_FOUND));
+        assert!(!is_retryable_status(StatusCode::UNAUTHORIZED));
+        assert!(!is_retryable_status(StatusCode::FORBIDDEN));
+
+        assert_eq!(retry_delay(0, None), Duration::from_millis(250));
+        assert_eq!(retry_delay(1, None), Duration::from_millis(500));
+        assert_eq!(retry_delay(2, None), Duration::from_millis(1000));
+        assert_eq!(retry_delay(10, None), Duration::from_secs(10));
+        assert_eq!(retry_delay(0, Some("3")), Duration::from_secs(3));
+        assert_eq!(retry_delay(0, Some("99")), Duration::from_secs(10));
+        assert_eq!(retry_delay(1, Some("invalid")), Duration::from_millis(500));
     }
 }

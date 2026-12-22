@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.11] - 2026-12-22
+
+### Fixed
+
+- **Durable deletion approvals:** approved deletions now persist in SQLite until the run completes cleanly, execute before uploads/downloads, prune completed items from the blocked list on partial errors, and resume automatically on retry instead of losing approvals and re-triggering Delete Guard.
+- **Runner scheduling & live progress:** the background poller skips pairs paused on Delete Guard, stamps poll timers when runs finish, queues new approvals if a sync is already running, and shows live scan/transfer counts on the Deletions tab.
+- **Nextcloud/WebDAV reliability & concurrency:** cached the DAV client per sync run to reuse HTTP connections, folder-creation cache, and credentials; added capped exponential retry/backoff for transient WebDAV errors (`423`, `429`, `5xx`), a 120s HTTP read timeout, a bounded in-flight operation window in the engine, and atomic local Trash `.trashinfo` creation.
+- **Desktop notification deduplication:** deduplicated repeated desktop alerts per pair/kind, escaped XDG notification markup, and updated the active notification in place instead of stacking duplicates.
+
 ## [1.2.10] - 2026-12-19
 
 ### Fixed

@@ -1989,7 +1989,7 @@ impl SyncBearGui {
         ui.heading("Planned Deletions");
         ui.label(
             egui::RichText::new(
-                "Files that Delete Guard blocked from being deleted. Tick files or folders to approve. Only selected paths run on the next sync; the others stay blocked.",
+                "Files that Delete Guard blocked from being deleted. Tick files or folders and click \"Approve and delete\" to save your approval and run the pair; saved approvals resume automatically on retry if interrupted.",
             )
             .small()
             .color(theme.muted_text),
@@ -2136,8 +2136,29 @@ impl SyncBearGui {
                                     }
                                 }
                                 if entry.running {
+                                    let running_label = if let Some(prog) =
+                                        snapshot.active_progress.get(&entry.pair_id)
+                                    {
+                                        if prog.files_total > 0 {
+                                            format!(
+                                                "Syncing {}/{}…",
+                                                prog.files_done, prog.files_total
+                                            )
+                                        } else {
+                                            "Syncing...".to_string()
+                                        }
+                                    } else if let Some(scan_files) = snapshot
+                                        .pair_statuses
+                                        .get(&entry.pair_id)
+                                        .map(|s| s.scan_files)
+                                        .filter(|&n| n > 0)
+                                    {
+                                        format!("Scanning ({scan_files} files)…")
+                                    } else {
+                                        "Syncing...".to_string()
+                                    };
                                     ui.label(
-                                        egui::RichText::new("Syncing...")
+                                        egui::RichText::new(running_label)
                                             .small()
                                             .color(theme.warning),
                                     );
@@ -2154,7 +2175,7 @@ impl SyncBearGui {
             }
             ui.label(
                 egui::RichText::new(
-                    "Approved paths run on the next sync. Unselected paths stay blocked. Deletions go to Trash unless PermanentDelete is selected.",
+                    "Clicking \"Approve and delete\" saves your selection and runs the pair right away. Unselected paths stay blocked, and saved approvals resume automatically on retry if a run is interrupted. Deletions go to Trash unless PermanentDelete is selected.",
                 )
                 .small()
                 .color(theme.muted_text),
@@ -4462,6 +4483,10 @@ mod bulk_conflict_tests {
 
         let cfg = AppConfig {
             db_path: dir.join("state.db"),
+            delete_guard: syncbear_core::DeleteGuardConfig {
+                policy: DeletePolicy::PermanentDelete,
+                ..syncbear_core::DeleteGuardConfig::default()
+            },
             pairs: vec![SyncPair {
                 id: "bulk".into(),
                 name: "Bulk".into(),
@@ -4507,7 +4532,8 @@ mod bulk_conflict_tests {
                 }
                 s.last_global_msg.contains("Resolved 2 of 2")
             }),
-            "the batch never reported its result"
+            "the batch never reported its result: {}",
+            rx.borrow().last_global_msg
         );
 
         assert!(
@@ -4540,6 +4566,10 @@ mod bulk_conflict_tests {
 
         let cfg = AppConfig {
             db_path: dir.join("state.db"),
+            delete_guard: syncbear_core::DeleteGuardConfig {
+                policy: DeletePolicy::PermanentDelete,
+                ..syncbear_core::DeleteGuardConfig::default()
+            },
             pairs: vec![SyncPair {
                 id: "bulk".into(),
                 name: "Bulk".into(),
@@ -4580,7 +4610,8 @@ mod bulk_conflict_tests {
             wait_until(&mut rx, Duration::from_secs(60), |s| {
                 s.last_global_msg.contains("Resolved 1 of 2")
             }),
-            "the batch never reported its result"
+            "the batch never reported its result: {}",
+            rx.borrow().last_global_msg
         );
 
         assert!(good_original.exists(), "the good original must stay");

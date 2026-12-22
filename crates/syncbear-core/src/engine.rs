@@ -1,11 +1,11 @@
 use crate::listing_cache::ListingCache;
 use crate::providers::{build_driver, build_driver_cached, FileEntry, StorageDriver};
 use crate::{
-    conflict_path_for, delete_file_state, is_conflict_copy_path, is_path_excluded,
-    load_pair_file_states,
-    normalize_rel_path, now_epoch_secs, open_state_db, upsert_synced_state, BaselineState,
-    ApprovedDeletions, BufferPool, DeleteGuardConfig, DeletePolicy, RamBudget, ScanCounter,
-    SyncDirection, SyncPair, SyncReport,
+    clear_approved_deletions, conflict_path_for, delete_file_state, is_conflict_copy_path,
+    is_path_excluded, load_approved_deletions, load_pair_file_states, normalize_rel_path,
+    now_epoch_secs, open_state_db, prune_blocked_deletions, remove_approved_deletion,
+    upsert_synced_state, ApprovedDeletions, BaselineState, BufferPool, DeleteGuardConfig,
+    DeletePolicy, RamBudget, ScanCounter, SyncDirection, SyncPair, SyncReport,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -496,11 +496,40 @@ pub async fn run_sync_pair_async_with_scan_approved(
     let metadata_ops = planned.metadata_ops;
     let src_driver = planned.src_driver;
     let dst_driver = planned.dst_driver;
-    let (transfer_ops, mut report) =
-        apply_delete_guard(planned.transfer_ops, planned.report, guard, approvals);
+    let db_path_appr = db_path.to_path_buf();
+    let pair_id_appr = pair.id.clone();
+    let persisted_approvals = tokio::task::spawn_blocking(move || {
+        load_approved_deletions(&db_path_appr, &pair_id_appr)
+    })
+    .await
+    .map_err(|e| format!("DB task panicked: {e}"))??;
+    let mut effective_approvals = persisted_approvals;
+    effective_approvals.local.extend(approvals.local.iter().cloned());
+    effective_approvals.remote.extend(approvals.remote.iter().cloned());
+
+    let (mut transfer_ops, mut report) = apply_delete_guard(
+        planned.transfer_ops,
+        planned.report,
+        guard,
+        &effective_approvals,
+    );
     if report.paused_reason.is_some() {
         return Ok(report);
     }
+
+    // Run deletions before uploads/downloads so approved removals make durable
+    // progress even if a later transfer fails.
+    let mut delete_ops = Vec::new();
+    let mut other_ops = Vec::new();
+    for op in transfer_ops.drain(..) {
+        if matches!(op, EngineOp::DeleteLocal { .. } | EngineOp::DeleteRemote { .. }) {
+            delete_ops.push(op);
+        } else {
+            other_ops.push(op);
+        }
+    }
+    delete_ops.extend(other_ops);
+    let transfer_ops = delete_ops;
 
     // Save the rows for files that are already in sync first: a stop in the
     // middle of the run must not lose them.
@@ -524,6 +553,19 @@ pub async fn run_sync_pair_async_with_scan_approved(
     .await?;
 
     if !op_errors.is_empty() {
+        if !counts.deleted_local_paths.is_empty() || !counts.deleted_remote_paths.is_empty() {
+            let db_path_prune = db_path.to_path_buf();
+            let pair_id_prune = pair.id.clone();
+            let del_local = counts.deleted_local_paths.clone();
+            let del_remote = counts.deleted_remote_paths.clone();
+            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+                prune_blocked_deletions(&db_path_prune, &pair_id_prune, &del_local, &del_remote)
+            })
+            .await
+            {
+                warn!(pair = %pair.name, error = %err, "Could not prune blocked deletions");
+            }
+        }
         for err in &op_errors {
             warn!(pair = %pair.name, error = %err, "Transfer operation failed");
         }
@@ -533,6 +575,22 @@ pub async fn run_sync_pair_async_with_scan_approved(
             op_errors.len(),
             op_errors.join("; ")
         ));
+    }
+
+    let db_path_clear = db_path.to_path_buf();
+    let pair_id_clear = pair.id.clone();
+    match tokio::task::spawn_blocking(move || {
+        clear_approved_deletions(&db_path_clear, &pair_id_clear)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            warn!(pair = %pair.name, error = %err, "Could not clear approved deletions");
+        }
+        Err(err) => {
+            warn!(pair = %pair.name, error = %err, "Approved deletions clear task panicked");
+        }
     }
 
     report.uploaded = counts.uploaded;
@@ -1288,6 +1346,8 @@ struct TransferCounts {
     downloaded: usize,
     deleted_local: usize,
     deleted_remote: usize,
+    deleted_local_paths: HashSet<String>,
+    deleted_remote_paths: HashSet<String>,
     conflicts: usize,
     bytes: u64,
     finished: usize,
@@ -1309,8 +1369,14 @@ impl TransferCounts {
                 self.conflicts += 1;
                 self.bytes += *bytes;
             }
-            ExecutedEngineOp::DeletedLocal { .. } => self.deleted_local += 1,
-            ExecutedEngineOp::DeletedRemote { .. } => self.deleted_remote += 1,
+            ExecutedEngineOp::DeletedLocal { rel_path } => {
+                self.deleted_local += 1;
+                self.deleted_local_paths.insert(rel_path.clone());
+            }
+            ExecutedEngineOp::DeletedRemote { rel_path } => {
+                self.deleted_remote += 1;
+                self.deleted_remote_paths.insert(rel_path.clone());
+            }
         }
     }
 }
@@ -1359,9 +1425,13 @@ fn save_state(
             remote_etag.as_deref(),
         )
         .map_err(|e| e.to_string()),
-        ExecutedEngineOp::DeletedLocal { rel_path }
-        | ExecutedEngineOp::DeletedRemote { rel_path } => {
-            delete_file_state(conn, pair_id, rel_path).map_err(|e| e.to_string())
+        ExecutedEngineOp::DeletedLocal { rel_path } => {
+            delete_file_state(conn, pair_id, rel_path).map_err(|e| e.to_string())?;
+            remove_approved_deletion(conn, pair_id, false, rel_path).map_err(|e| e.to_string())
+        }
+        ExecutedEngineOp::DeletedRemote { rel_path } => {
+            delete_file_state(conn, pair_id, rel_path).map_err(|e| e.to_string())?;
+            remove_approved_deletion(conn, pair_id, true, rel_path).map_err(|e| e.to_string())
         }
     }
 }
@@ -1491,9 +1561,11 @@ async fn execute_transfer_ops(
         .sum();
     let files_done = Arc::new(AtomicUsize::new(0));
     let bytes_done = Arc::new(AtomicU64::new(0));
+    let max_in_flight = pool.max_operations().max(1);
+    let mut ops_iter = ops.into_iter();
     let mut join_set: JoinSet<Result<ExecutedEngineOp, String>> = JoinSet::new();
 
-    for op in ops {
+    let spawn_op = |join_set: &mut JoinSet<Result<ExecutedEngineOp, String>>, op: EngineOp| {
         let s_drv = Arc::clone(&src_driver);
         let d_drv = Arc::clone(&dst_driver);
         let pool_c = pool.clone();
@@ -1685,6 +1757,13 @@ async fn execute_transfer_ops(
             }
             Ok(result)
         });
+    };
+
+    for _ in 0..max_in_flight {
+        let Some(op) = ops_iter.next() else {
+            break;
+        };
+        spawn_op(&mut join_set, op);
     }
 
     const SAVE_BATCH: usize = 200;
@@ -1704,6 +1783,9 @@ async fn execute_transfer_ops(
             && let Err(err) = flush_states(&conn, pair_id, &mut pending).await
         {
             warn!(pair = %pair_id, error = %err, "Could not save file states");
+        }
+        if let Some(next_op) = ops_iter.next() {
+            spawn_op(&mut join_set, next_op);
         }
     }
     if let Err(err) = flush_states(&conn, pair_id, &mut pending).await {
@@ -2315,6 +2397,188 @@ mod tests {
         let baselines = load_pair_file_states(&conn, &pair.id).unwrap();
         assert!(baselines.contains_key("ok.txt"));
         assert!(!baselines.contains_key("fail.txt"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persisted_approvals_survive_partial_failure_and_clear_on_success() {
+        let root =
+            std::env::temp_dir().join(format!("syncbear-persisted-appr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let db = root.join("state.db");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"a").unwrap();
+        std::fs::write(src.join("b.txt"), b"b").unwrap();
+
+        let pair = SyncPair {
+            id: "persisted-appr".into(),
+            name: "Persisted Approval Pair".into(),
+            enabled: true,
+            direction: SyncDirection::Bidirectional,
+            source: Endpoint::Local { path: src.clone() },
+            target: Endpoint::Local { path: dst.clone() },
+            db_path_override: None,
+            ignore_patterns: vec![],
+            excluded_paths: vec![],
+            poll_interval_secs: 60,
+            start_on_launch: true,
+        };
+        run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
+
+        // Remove both files on target and create a failing upload (file collides with dir).
+        std::fs::remove_file(dst.join("a.txt")).unwrap();
+        std::fs::remove_file(dst.join("b.txt")).unwrap();
+        std::fs::write(src.join("fail.txt"), b"boom").unwrap();
+        std::fs::create_dir_all(dst.join("fail.txt")).unwrap();
+
+        let guard = DeleteGuardConfig {
+            policy: DeletePolicy::PermanentDelete,
+            bulk_guard_enabled: true,
+            max_deletions_per_run: 1,
+        };
+
+        // Record blocked deletions as the runner does before approval.
+        crate::save_blocked_deletions(
+            &db,
+            &crate::BlockedDeletionsRecord {
+                pair_id: pair.id.clone(),
+                reason: "Delete Guard triggered".into(),
+                local_paths: vec!["a.txt".into(), "b.txt".into()],
+                remote_paths: vec![],
+            },
+        )
+        .unwrap();
+
+        // Persist approvals for a.txt and b.txt.
+        let approvals = ApprovedDeletions {
+            local: ["a.txt", "b.txt"].into_iter().map(String::from).collect(),
+            remote: HashSet::new(),
+        };
+        crate::save_approved_deletions(&db, &pair.id, &approvals).unwrap();
+
+        // First run fails on fail.txt, but deletions ran first and were pruned from blocked list.
+        let err = run_sync_pair_with_guard(&db, &pair, &RamBudget::default(), &guard).unwrap_err();
+        assert!(err.contains("failed"), "got: {err}");
+        assert!(!src.join("a.txt").exists());
+        assert!(!src.join("b.txt").exists());
+        assert!(
+            crate::load_blocked_deletions(&db, &pair.id)
+                .unwrap()
+                .is_none(),
+            "completed deletions should be pruned from blocked_deletions even on error"
+        );
+        // The completed deletions were removed from approved_deletions.
+        let remaining_appr = crate::load_approved_deletions(&db, &pair.id).unwrap();
+        assert!(remaining_appr.local.is_empty());
+
+        // Now test a clean completion clears any leftover approval so future deletions are guarded.
+        std::fs::remove_dir_all(dst.join("fail.txt")).unwrap();
+        crate::save_approved_deletions(
+            &db,
+            &pair.id,
+            &ApprovedDeletions {
+                local: ["stale1.txt", "stale2.txt"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                remote: HashSet::new(),
+            },
+        )
+        .unwrap();
+        let clean = run_sync_pair_with_guard(&db, &pair, &RamBudget::default(), &guard).unwrap();
+        assert!(clean.paused_reason.is_none());
+        let after_clean = crate::load_approved_deletions(&db, &pair.id).unwrap();
+        assert!(after_clean.local.is_empty());
+        assert!(after_clean.remote.is_empty());
+
+        // Now introduce two new deletions and verify they are still guarded.
+        std::fs::write(src.join("c.txt"), b"c").unwrap();
+        std::fs::write(src.join("d.txt"), b"d").unwrap();
+        run_sync_pair_with_guard(&db, &pair, &RamBudget::default(), &guard).unwrap();
+        std::fs::remove_file(dst.join("c.txt")).unwrap();
+        std::fs::remove_file(dst.join("d.txt")).unwrap();
+        let paused = run_sync_pair_with_guard(&db, &pair, &RamBudget::default(), &guard).unwrap();
+        assert!(paused.paused_reason.is_some());
+        assert_eq!(paused.planned_delete_local.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_blocked_deletions_keeps_unexecuted_paths_on_error() {
+        let root =
+            std::env::temp_dir().join(format!("syncbear-prune-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let db = root.join("state.db");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"a").unwrap();
+        std::fs::write(src.join("b.txt"), b"b").unwrap();
+        std::fs::write(src.join("c.txt"), b"c").unwrap();
+
+        let pair = SyncPair {
+            id: "prune-partial".into(),
+            name: "Prune Partial Pair".into(),
+            enabled: true,
+            direction: SyncDirection::Bidirectional,
+            source: Endpoint::Local { path: src.clone() },
+            target: Endpoint::Local { path: dst.clone() },
+            db_path_override: None,
+            ignore_patterns: vec![],
+            excluded_paths: vec![],
+            poll_interval_secs: 60,
+            start_on_launch: true,
+        };
+        run_sync_pair(&db, &pair, &RamBudget::default()).unwrap();
+
+        std::fs::remove_file(dst.join("a.txt")).unwrap();
+        std::fs::remove_file(dst.join("b.txt")).unwrap();
+        std::fs::remove_file(dst.join("c.txt")).unwrap();
+        std::fs::write(src.join("fail.txt"), b"boom").unwrap();
+        std::fs::create_dir_all(dst.join("fail.txt")).unwrap();
+
+        crate::save_blocked_deletions(
+            &db,
+            &crate::BlockedDeletionsRecord {
+                pair_id: pair.id.clone(),
+                reason: "Delete Guard triggered".into(),
+                local_paths: vec!["a.txt".into(), "b.txt".into(), "c.txt".into()],
+                remote_paths: vec![],
+            },
+        )
+        .unwrap();
+        crate::save_approved_deletions(
+            &db,
+            &pair.id,
+            &ApprovedDeletions {
+                local: ["a.txt".to_string()].into_iter().collect(),
+                remote: HashSet::new(),
+            },
+        )
+        .unwrap();
+
+        let guard = DeleteGuardConfig {
+            policy: DeletePolicy::PermanentDelete,
+            bulk_guard_enabled: true,
+            max_deletions_per_run: 1,
+        };
+        // Approve a.txt while b.txt and c.txt stay unapproved (> threshold 1); fail.txt causes Err.
+        let err = run_sync_pair_with_guard(&db, &pair, &RamBudget::default(), &guard).unwrap_err();
+        assert!(err.contains("failed"), "got: {err}");
+        assert!(!src.join("a.txt").exists());
+        assert!(src.join("b.txt").exists());
+        assert!(src.join("c.txt").exists());
+
+        let remaining = crate::load_blocked_deletions(&db, &pair.id)
+            .unwrap()
+            .expect("b.txt and c.txt should remain in blocked_deletions");
+        assert_eq!(remaining.local_paths, vec!["b.txt".to_string(), "c.txt".to_string()]);
 
         let _ = std::fs::remove_dir_all(&root);
     }

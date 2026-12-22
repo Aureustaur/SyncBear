@@ -39,6 +39,7 @@ pub fn build_http_client() -> std::result::Result<reqwest::Client, String> {
     });
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(120))
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))
 }
@@ -155,6 +156,7 @@ pub struct BufferPool {
     chunk_permits: Arc<Semaphore>,
     transfer_permits: Arc<Semaphore>,
     operation_permits: Arc<Semaphore>,
+    max_operations: usize,
     chunk_size: usize,
     total_chunks: usize,
     limiter: Option<Arc<BandwidthLimiter>>,
@@ -178,6 +180,7 @@ impl BufferPool {
             chunk_permits: Arc::new(Semaphore::new(total_chunks)),
             transfer_permits: Arc::new(Semaphore::new(budget.max_concurrent_transfers)),
             operation_permits: Arc::new(Semaphore::new(budget.max_concurrent_transfers)),
+            max_operations: budget.max_concurrent_transfers,
             chunk_size: budget.chunk_bytes(),
             total_chunks,
             limiter,
@@ -238,6 +241,10 @@ impl BufferPool {
         &self,
     ) -> std::result::Result<OwnedSemaphorePermit, tokio::sync::AcquireError> {
         self.operation_permits.clone().acquire_owned().await
+    }
+
+    pub fn max_operations(&self) -> usize {
+        self.max_operations
     }
 
     pub fn chunk_size(&self) -> usize {
@@ -870,6 +877,116 @@ pub fn clear_blocked_deletions(
     Ok(())
 }
 
+pub fn save_approved_deletions(
+    db_path: &Path,
+    pair_id: &str,
+    approvals: &ApprovedDeletions,
+) -> std::result::Result<(), String> {
+    if approvals.local.is_empty() && approvals.remote.is_empty() {
+        return Ok(());
+    }
+    let conn = open_state_db(db_path).map_err(|e| e.to_string())?;
+    let now = now_epoch_secs() as i64;
+    conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+    let res = (|| -> std::result::Result<(), String> {
+        let mut stmt = conn
+            .prepare(
+                "INSERT OR IGNORE INTO approved_deletions
+                    (pair_id, side, rel_path, approved_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(|e| e.to_string())?;
+        for rel_path in &approvals.local {
+            stmt.execute(params![pair_id, "local", rel_path, now])
+                .map_err(|e| e.to_string())?;
+        }
+        for rel_path in &approvals.remote {
+            stmt.execute(params![pair_id, "remote", rel_path, now])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => conn.execute_batch("COMMIT").map_err(|e| e.to_string()),
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
+}
+
+pub fn load_approved_deletions(
+    db_path: &Path,
+    pair_id: &str,
+) -> std::result::Result<ApprovedDeletions, String> {
+    let conn = open_state_db(db_path).map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT side, rel_path FROM approved_deletions WHERE pair_id = ?1")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![pair_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut approvals = ApprovedDeletions::default();
+    for row in rows {
+        let (side, rel_path) = row.map_err(|e| e.to_string())?;
+        if side == "remote" {
+            approvals.remote.insert(rel_path);
+        } else if side == "local" {
+            approvals.local.insert(rel_path);
+        }
+    }
+    Ok(approvals)
+}
+
+pub fn clear_approved_deletions(
+    db_path: &Path,
+    pair_id: &str,
+) -> std::result::Result<(), String> {
+    let conn = open_state_db(db_path).map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM approved_deletions WHERE pair_id = ?1",
+        params![pair_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn remove_approved_deletion(
+    conn: &Connection,
+    pair_id: &str,
+    is_remote: bool,
+    rel_path: &str,
+) -> Result<()> {
+    let side = if is_remote { "remote" } else { "local" };
+    conn.execute(
+        "DELETE FROM approved_deletions WHERE pair_id = ?1 AND side = ?2 AND rel_path = ?3",
+        params![pair_id, side, rel_path],
+    )?;
+    Ok(())
+}
+
+pub fn prune_blocked_deletions(
+    db_path: &Path,
+    pair_id: &str,
+    deleted_local: &HashSet<String>,
+    deleted_remote: &HashSet<String>,
+) -> std::result::Result<Option<BlockedDeletionsRecord>, String> {
+    let Some(mut rec) = load_blocked_deletions(db_path, pair_id)? else {
+        return Ok(None);
+    };
+    rec.local_paths.retain(|p| !deleted_local.contains(p));
+    rec.remote_paths.retain(|p| !deleted_remote.contains(p));
+    if rec.local_paths.is_empty() && rec.remote_paths.is_empty() {
+        clear_blocked_deletions(db_path, pair_id)?;
+        Ok(None)
+    } else {
+        save_blocked_deletions(db_path, &rec)?;
+        Ok(Some(rec))
+    }
+}
+
 pub fn load_blocked_deletions(
     db_path: &Path,
     pair_id: &str,
@@ -951,6 +1068,13 @@ pub fn open_state_db(db_path: &Path) -> Result<Connection> {
             local_paths_json TEXT NOT NULL,
             remote_paths_json TEXT NOT NULL,
             updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS approved_deletions (
+            pair_id TEXT NOT NULL,
+            side TEXT NOT NULL,
+            rel_path TEXT NOT NULL,
+            approved_at INTEGER NOT NULL,
+            PRIMARY KEY (pair_id, side, rel_path)
         );
     ",
     )?;
@@ -2110,6 +2234,97 @@ mod tests {
         assert_eq!(loaded, record);
 
         clear_blocked_deletions(&db, "pair-1").unwrap();
+        assert!(load_blocked_deletions(&db, "pair-1").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn approved_deletions_persist_merge_remove_and_clear() {
+        let root = make_temp_dir("approved-deletions");
+        let db = root.join("state.db");
+
+        let first = ApprovedDeletions {
+            local: ["a.txt".to_string(), "b.txt".to_string()]
+                .into_iter()
+                .collect(),
+            remote: ["r1.txt".to_string()].into_iter().collect(),
+        };
+        save_approved_deletions(&db, "pair-1", &first).unwrap();
+
+        let second = ApprovedDeletions {
+            local: ["b.txt".to_string(), "c.txt".to_string()]
+                .into_iter()
+                .collect(),
+            remote: ["r2.txt".to_string()].into_iter().collect(),
+        };
+        save_approved_deletions(&db, "pair-1", &second).unwrap();
+
+        let loaded = load_approved_deletions(&db, "pair-1").unwrap();
+        assert_eq!(
+            loaded.local,
+            ["a.txt", "b.txt", "c.txt"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+        assert_eq!(
+            loaded.remote,
+            ["r1.txt", "r2.txt"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+
+        let conn = open_state_db(&db).unwrap();
+        remove_approved_deletion(&conn, "pair-1", false, "a.txt").unwrap();
+        remove_approved_deletion(&conn, "pair-1", true, "r1.txt").unwrap();
+        drop(conn);
+
+        let after_remove = load_approved_deletions(&db, "pair-1").unwrap();
+        assert!(!after_remove.local.contains("a.txt"));
+        assert!(after_remove.local.contains("b.txt"));
+        assert!(after_remove.local.contains("c.txt"));
+        assert!(!after_remove.remote.contains("r1.txt"));
+        assert!(after_remove.remote.contains("r2.txt"));
+
+        clear_approved_deletions(&db, "pair-1").unwrap();
+        let after_clear = load_approved_deletions(&db, "pair-1").unwrap();
+        assert!(after_clear.local.is_empty());
+        assert!(after_clear.remote.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_blocked_deletions_updates_and_clears_when_empty() {
+        let root = make_temp_dir("prune-blocked");
+        let db = root.join("state.db");
+        let record = BlockedDeletionsRecord {
+            pair_id: "pair-1".into(),
+            reason: "Delete Guard triggered".into(),
+            local_paths: vec!["a.txt".into(), "b.txt".into()],
+            remote_paths: vec!["r.txt".into()],
+        };
+        save_blocked_deletions(&db, &record).unwrap();
+
+        let partial = prune_blocked_deletions(
+            &db,
+            "pair-1",
+            &["a.txt".to_string()].into_iter().collect(),
+            &HashSet::new(),
+        )
+        .unwrap()
+        .expect("remaining paths should stay persisted");
+        assert_eq!(partial.local_paths, vec!["b.txt".to_string()]);
+        assert_eq!(partial.remote_paths, vec!["r.txt".to_string()]);
+
+        let empty = prune_blocked_deletions(
+            &db,
+            "pair-1",
+            &["b.txt".to_string()].into_iter().collect(),
+            &["r.txt".to_string()].into_iter().collect(),
+        )
+        .unwrap();
+        assert!(empty.is_none());
         assert!(load_blocked_deletions(&db, "pair-1").unwrap().is_none());
         let _ = std::fs::remove_dir_all(&root);
     }

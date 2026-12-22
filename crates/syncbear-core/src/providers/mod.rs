@@ -249,6 +249,7 @@ pub struct NextcloudDriver {
     remote_path: String,
     username: String,
     cache: Option<Arc<ListingCache>>,
+    cached_client: std::sync::Mutex<Option<NextcloudClient>>,
 }
 
 impl NextcloudDriver {
@@ -258,6 +259,7 @@ impl NextcloudDriver {
             remote_path,
             username,
             cache: None,
+            cached_client: std::sync::Mutex::new(None),
         }
     }
 
@@ -268,7 +270,17 @@ impl NextcloudDriver {
     }
 
     fn client(&self) -> Result<NextcloudClient, String> {
-        NextcloudClient::from_endpoint(&self.base_url, &self.remote_path, &self.username)
+        let mut slot = self
+            .cached_client
+            .lock()
+            .map_err(|_| "nextcloud client cache lock is poisoned".to_string())?;
+        if let Some(client) = slot.as_ref() {
+            return Ok(client.clone());
+        }
+        let client =
+            NextcloudClient::from_endpoint(&self.base_url, &self.remote_path, &self.username)?;
+        *slot = Some(client.clone());
+        Ok(client)
     }
 }
 
@@ -277,6 +289,7 @@ pub struct WebDavDriver {
     remote_path: String,
     username: String,
     cache: Option<Arc<ListingCache>>,
+    cached_client: std::sync::Mutex<Option<NextcloudClient>>,
 }
 
 impl WebDavDriver {
@@ -286,6 +299,7 @@ impl WebDavDriver {
             remote_path,
             username,
             cache: None,
+            cached_client: std::sync::Mutex::new(None),
         }
     }
 
@@ -296,7 +310,17 @@ impl WebDavDriver {
     }
 
     fn client(&self) -> Result<NextcloudClient, String> {
-        NextcloudClient::webdav_from_endpoint(&self.url, &self.remote_path, &self.username)
+        let mut slot = self
+            .cached_client
+            .lock()
+            .map_err(|_| "webdav client cache lock is poisoned".to_string())?;
+        if let Some(client) = slot.as_ref() {
+            return Ok(client.clone());
+        }
+        let client =
+            NextcloudClient::webdav_from_endpoint(&self.url, &self.remote_path, &self.username)?;
+        *slot = Some(client.clone());
+        Ok(client)
     }
 }
 
